@@ -1,4 +1,4 @@
-# Agent Hub · macOS 多 Agent 协同平台
+# Triumvir · macOS 多 Agent 协同平台
 
 在一个桌面 App 里统一管理 **Claude / Codex / Antigravity**，让它们通过共享上下文分工协作，并用画布编排工作流。
 
@@ -25,7 +25,7 @@ src/
 │  │  ├─ codex.ts           @openai/codex-sdk 的 Thread.runStreamed()
 │  │  └─ antigravity.ts     ~/.gemini/antigravity/bin/agentapi
 │  ├─ context/store.ts      共享上下文“黑板”（JSON 持久化）
-│  ├─ mcp/server.ts         本地 MCP 服务 http://127.0.0.1:47821/mcp
+│  ├─ mcp/server.ts         本地 MCP 服务 http://127.0.0.1:47821/mcp（开发版 47831）
 │  │                        工具：context_list / context_read / context_write
 │  └─ workflow/engine.ts    DAG 执行器：并行、人工确认、失败跳过下游、取消
 ├─ preload/                 window.hub 安全桥接
@@ -48,6 +48,7 @@ src/
 - 真实跑一次工作流（会消耗各家额度）。
 - Antigravity 适配器：`agentapi` 的输出格式还不清楚。目前是从输出里提取会话 UUID，再轮询 `get-conversation-metadata` 判断是否完成。第一次跑完后需要按实际输出修改 `looksFinished()`。
 - Antigravity 接入共享上下文：需要手动在 Antigravity 的 MCP 配置里加上 `http://127.0.0.1:47821/mcp`（平台不会自动改你的配置文件）。
+- 开发版与已安装的 App 相互隔离：`npm run dev` / `npm start` 使用端口 47831 和数据目录 `~/Library/Application Support/agent-hub-dev`，窗口名为 Triumvir Dev；已安装的 Triumvir 使用 47821 和 `agent-hub`。两者可以同时运行。
 
 ## 下一步
 

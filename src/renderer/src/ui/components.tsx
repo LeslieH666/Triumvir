@@ -1,5 +1,5 @@
 /**
- * Agent Hub UI · 基础组件
+ * Triumvir UI · 基础组件
  *
  * 所有界面都应从这里取控件，而不是手写 className：
  * 颜色、圆角、阴影统一来自 tokens.css 的语义令牌，浅色 / 深色自动适配。

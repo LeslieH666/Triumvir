@@ -1,8 +1,9 @@
 {
   "name": "agent-hub",
+  "productName": "Triumvir",
   "version": "0.1.0",
   "private": true,
-  "description": "macOS 多 Agent 协同平台：统一管理 Claude / Codex / Antigravity，共享上下文，画布编排工作流",
+  "description": "Triumvir · macOS 多 Agent 协同平台：Claude 总负责，Codex 与 Gemini（Antigravity）协作，共享上下文，画布编排工作流",
   "main": "out/main/index.js",
   "type": "module",
   "scripts": {
@@ -10,7 +11,8 @@
     "build": "electron-vite build",
     "start": "electron-vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
-    "postinstall": "node node_modules/electron/install.js"
+    "postinstall": "node node_modules/electron/install.js",
+    "dist": "electron-vite build && electron-builder --mac dir"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.3.337",
@@ -29,8 +31,37 @@
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.1",
     "electron": "^45.6.1",
+    "electron-builder": "^26.18.0",
     "electron-vite": "^6.0.0",
     "typescript": "^7.0.2",
     "vite": "^8.4.1"
+  },
+  "build": {
+    "appId": "app.triumvir.desktop",
+    "productName": "Triumvir",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "out/**",
+      "build/icon.png",
+      "package.json"
+    ],
+    "asar": false,
+    "mac": {
+      "icon": "build/icon.icns",
+      "category": "public.app-category.developer-tools",
+      "target": [
+        {
+          "target": "dir",
+          "arch": [
+            "arm64"
+          ]
+        }
+      ],
+      "identity": null,
+      "darkModeSupport": true
+    }
   }
 }

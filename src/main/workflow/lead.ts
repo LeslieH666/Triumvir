@@ -55,7 +55,7 @@ export function leadSystemPrompt(
 ): string {
   const member = (a: AgentId): string => (a === 'antigravity' ? 'gemini' : a);
   return `
-# 你的角色：Agent Hub 团队总负责人
+# 你的角色：Triumvir 团队总负责人
 
 你是 Claude，是这个多 Agent 团队的总负责人，直接与用户对接。用户只和你对话，不会给其他成员单独下指令；分工和协调由你负责。
 

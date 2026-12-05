@@ -7,7 +7,7 @@ import type { AgentId } from '@shared/types';
 const CANDIDATES: Record<AgentId, { bundleId?: string; paths: string[] }> = {
   claude: { bundleId: 'com.anthropic.claudefordesktop', paths: ['/Applications/Claude.app'] },
   codex: { bundleId: 'com.openai.codex', paths: ['/Applications/Codex.app', '/Applications/ChatGPT.app'] },
-  antigravity: { paths: ['/Applications/Gemini.app', '/Applications/Antigravity.app'] },
+  antigravity: { bundleId: 'com.google.antigravity', paths: ['/Applications/Antigravity.app', '/Applications/Gemini.app'] },
 };
 
 let cache: Promise<Partial<Record<AgentId, string>>> | null = null;

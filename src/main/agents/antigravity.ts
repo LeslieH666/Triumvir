@@ -66,12 +66,12 @@ export class AntigravityAdapter implements AgentAdapter {
       await agentapi(['send-message', conversationId, prompt], ep, ctx.signal);
     } else if (task.model) {
       // ConversationService 的 model 字段取值未确认；指定模型时改用文档明确的 agentapi new-conversation --model
-      const out = await agentapi(['new-conversation', `--model=${task.model}`, '--title=AgentHub task', prompt], ep, ctx.signal);
+      const out = await agentapi(['new-conversation', `--model=${task.model}`, '--title=Triumvir task', prompt], ep, ctx.signal);
       conversationId = parseConversationId(out);
       if (!conversationId) throw new Error(`agentapi 未返回会话 ID：${out.slice(0, 300)}`);
     } else {
       const res = await call<{ conversation?: { id?: string } }>(ep, 'CreateConversation', {
-        title: 'AgentHub task',
+        title: 'Triumvir task',
         tags: ['agenthub'],
         prompt: [{ text: prompt }],
       }, ctx.signal);

@@ -47,7 +47,7 @@ export function Gallery({ onClose }: { onClose(): void }): React.JSX.Element {
         <div>
           <h1>墨与纸 · 鸢尾紫</h1>
           <p>
-            Agent Hub 的设计系统。暖调中性色是纸面，<span className="gallery-iris">鸢尾紫</span>只代表“你”：
+            Triumvir 的设计系统。暖调中性色是纸面，<span className="gallery-iris">鸢尾紫</span>只代表“你”：
             你的消息、你的决定、运行与焦点。三家 Agent 的品牌色只用在头像与节点标记上。
           </p>
         </div>

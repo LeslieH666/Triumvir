@@ -1,4 +1,5 @@
 import { app, BrowserWindow, dialog, ipcMain, nativeTheme, shell } from 'electron';
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, relative, resolve } from 'node:path';
@@ -13,7 +14,45 @@ import { SettingsStore } from './settings';
 import { WorkflowEngine } from './workflow/engine';
 import { sampleWorkflow } from './workflow/sample';
 
-const MCP_PORT = Number(process.env.AGENT_HUB_MCP_PORT ?? 47821);
+/**
+ * 已安装的 App 与开发版（npm run dev / start）互不干扰：
+ * 开发版使用独立的 MCP 端口和数据目录，可以在 Triumvir 里开发 Triumvir 本身，
+ * 同时运行两份也不会抢端口、互相覆盖历史与设置。
+ * 数据目录沿用改名前的 agent-hub，保留已有的历史、设置与共享上下文。
+ */
+const IS_DEV = !app.isPackaged;
+const MCP_PORT = Number(process.env.AGENT_HUB_MCP_PORT ?? (IS_DEV ? 47831 : 47821));
+
+app.setName(IS_DEV ? 'Triumvir Dev' : 'Triumvir');
+app.setPath('userData', join(app.getPath('appData'), IS_DEV ? 'agent-hub-dev' : 'agent-hub'));
+
+/**
+ * 从“访达”启动的 App 只拿到系统最小 PATH（/usr/bin:/bin…），找不到 node、npm、brew 安装的工具，
+ * Agent 运行命令会失败。启动时从用户的登录 shell 读取完整 PATH。
+ */
+function loadShellPath(): void {
+  if (process.platform !== 'darwin') return;
+  try {
+    const shellBin = process.env.SHELL || '/bin/zsh';
+    const out = execFileSync(shellBin, ['-ilc', 'printf "__PATH__%s__PATH__" "$PATH"'], {
+      encoding: 'utf8',
+      timeout: 5000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const m = out.match(/__PATH__(.*)__PATH__/);
+    if (m?.[1]) {
+      const merged = [...new Set([...m[1].split(':'), ...(process.env.PATH ?? '').split(':')])].filter(Boolean);
+      process.env.PATH = merged.join(':');
+    }
+  } catch {
+    // 读取失败时补上常见位置
+    process.env.PATH = [process.env.PATH, '/opt/homebrew/bin', '/usr/local/bin'].filter(Boolean).join(':');
+  }
+}
+loadShellPath();
+
+/** 开发模式下 Dock 显示 Triumvir 图标（打包后的 App 使用 build/icon.icns） */
+const iconPath = join(app.getAppPath(), 'build', 'icon.png');
 
 let win: BrowserWindow | null = null;
 let mcpUrl = '';
@@ -162,7 +201,8 @@ function createWindow(): void {
   win = new BrowserWindow({
     width: 1440,
     height: 900,
-    title: 'Agent Hub',
+    title: IS_DEV ? 'Triumvir Dev' : 'Triumvir',
+    icon: existsSync(iconPath) ? iconPath : undefined,
     titleBarStyle: 'hiddenInset',
     trafficLightPosition: { x: 16, y: 17 },
     backgroundColor: nativeTheme.shouldUseDarkColors ? '#161719' : '#f7f7f5',
@@ -177,10 +217,11 @@ function createWindow(): void {
 }
 
 app.whenReady().then(async () => {
+  if (process.platform === 'darwin' && !app.isPackaged && existsSync(iconPath)) app.dock?.setIcon(iconPath);
   try {
     await bootstrap();
   } catch (err) {
-    dialog.showErrorBox('Agent Hub 启动失败', String(err));
+    dialog.showErrorBox('Triumvir 启动失败', String(err));
   }
   createWindow();
   app.on('activate', () => BrowserWindow.getAllWindows().length === 0 && createWindow());
