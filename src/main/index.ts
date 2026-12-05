@@ -1,0 +1,100 @@
+import { app, BrowserWindow, dialog, ipcMain } from 'electron';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import type { Workflow } from '@shared/types';
+import { adapters } from './agents/registry';
+import { ContextStore } from './context/store';
+import { startMcpServer } from './mcp/server';
+import { WorkflowEngine } from './workflow/engine';
+import { sampleWorkflow } from './workflow/sample';
+
+const MCP_PORT = Number(process.env.AGENT_HUB_MCP_PORT ?? 47821);
+
+let win: BrowserWindow | null = null;
+let mcpUrl = '';
+
+const dataDir = (): string => app.getPath('userData');
+const workflowsDir = (): string => join(dataDir(), 'workflows');
+const defaultWorkspace = join(homedir(), 'AgentHub', 'workspace');
+
+function send(channel: string, payload: unknown): void {
+  win?.webContents.send(channel, payload);
+}
+
+async function bootstrap(): Promise<void> {
+  mkdirSync(workflowsDir(), { recursive: true });
+  mkdirSync(defaultWorkspace, { recursive: true });
+
+  const store = new ContextStore(join(dataDir(), 'context.json'));
+  store.on('change', (list) => send('context:changed', list));
+
+  const { url } = await startMcpServer(store, MCP_PORT);
+  mcpUrl = url;
+
+  const engine = new WorkflowEngine(store, () => mcpUrl);
+  engine.on('event', (ev) => send('run:event', ev));
+
+  // ---- Agent 管理 ----
+  ipcMain.handle('agents:health', () => Promise.all(Object.values(adapters).map((a) => a.health())));
+
+  // ---- 共享上下文 ----
+  ipcMain.handle('context:list', () => store.list());
+  ipcMain.handle('context:set', (_e, key: string, value: string) => store.set(key, value, 'user'));
+  ipcMain.handle('context:delete', (_e, key: string) => store.delete(key));
+
+  // ---- 工作流 ----
+  ipcMain.handle('workflow:list', (): Workflow[] => {
+    const files = readdirSync(workflowsDir()).filter((f) => f.endsWith('.json'));
+    const list = files.map((f) => JSON.parse(readFileSync(join(workflowsDir(), f), 'utf8')) as Workflow);
+    return list.length ? list : [sampleWorkflow(defaultWorkspace)];
+  });
+  ipcMain.handle('workflow:save', (_e, wf: Workflow) => {
+    writeFileSync(join(workflowsDir(), `${wf.id}.json`), JSON.stringify(wf, null, 2));
+  });
+  ipcMain.handle('workflow:run', (_e, wf: Workflow) => {
+    if (!existsSync(wf.workspace)) throw new Error(`工作目录不存在：${wf.workspace}`);
+    return engine.start(wf);
+  });
+  ipcMain.handle('workflow:cancel', (_e, runId: string) => engine.cancel(runId));
+  ipcMain.handle('workflow:approve', (_e, runId: string, nodeId: string, ok: boolean) =>
+    engine.approve(runId, nodeId, ok),
+  );
+
+  ipcMain.handle('app:pickDirectory', async () => {
+    const r = await dialog.showOpenDialog({ properties: ['openDirectory', 'createDirectory'] });
+    return r.canceled ? null : r.filePaths[0];
+  });
+  ipcMain.handle('app:info', () => ({ mcpUrl, defaultWorkspace }));
+}
+
+function createWindow(): void {
+  win = new BrowserWindow({
+    width: 1440,
+    height: 900,
+    title: 'Agent Hub',
+    titleBarStyle: 'hiddenInset',
+    webPreferences: {
+      preload: join(import.meta.dirname, '../preload/index.mjs'),
+      sandbox: false, // ESM preload 需要关闭 sandbox
+      contextIsolation: true,
+    },
+  });
+  if (process.env.ELECTRON_RENDERER_URL) void win.loadURL(process.env.ELECTRON_RENDERER_URL);
+  else void win.loadFile(join(import.meta.dirname, '../renderer/index.html'));
+}
+
+app.whenReady().then(async () => {
+  try {
+    await bootstrap();
+  } catch (err) {
+    dialog.showErrorBox('Agent Hub 启动失败', String(err));
+  }
+  createWindow();
+  app.on('activate', () => BrowserWindow.getAllWindows().length === 0 && createWindow());
+});
+
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') app.quit();
+});
+

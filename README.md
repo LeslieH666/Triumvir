@@ -1,0 +1,58 @@
+# Agent Hub · macOS 多 Agent 协同平台
+
+在一个桌面 App 里统一管理 **Claude / Codex / Antigravity**，让它们通过共享上下文分工协作，并用画布编排工作流。
+
+## 运行
+
+```bash
+npm install        # 会自动下载 Electron 二进制
+npm run dev        # 开发模式（热更新）
+npm run build && npm start   # 生产构建后运行
+npm run typecheck
+```
+
+前置条件：本机已登录各家 Agent——`~/.claude`（Claude）、`~/.codex/auth.json`（Codex）、Antigravity.app 已安装并运行。
+
+## 架构
+
+```
+src/
+├─ shared/types.ts          主进程/界面共享类型（AgentEvent、Workflow、RunEvent…）
+├─ main/                    Electron 主进程 = 编排引擎
+│  ├─ index.ts              窗口、IPC、启动 MCP 服务
+│  ├─ agents/               适配器层（统一接口 AgentAdapter）
+│  │  ├─ claude.ts          @anthropic-ai/claude-agent-sdk 的 query()
+│  │  ├─ codex.ts           @openai/codex-sdk 的 Thread.runStreamed()
+│  │  └─ antigravity.ts     ~/.gemini/antigravity/bin/agentapi
+│  ├─ context/store.ts      共享上下文“黑板”（JSON 持久化）
+│  ├─ mcp/server.ts         本地 MCP 服务 http://127.0.0.1:47821/mcp
+│  │                        工具：context_list / context_read / context_write
+│  └─ workflow/engine.ts    DAG 执行器：并行、人工确认、失败跳过下游、取消
+├─ preload/                 window.hub 安全桥接
+└─ renderer/                React + React Flow 界面
+   └─ components/           AgentPanel / ContextPanel / FlowNode / Inspector / RunLog
+```
+
+**协作方式**
+- 每个 Agent 运行时都会接入 `hub` MCP 服务（Claude 用 `mcpServers` 选项，Codex 用 `mcp_servers` 配置覆盖），可以读写共享上下文。
+- 节点提示词支持 `{{context.<key>}}` 和 `{{nodes.<节点ID>}}`；上游节点产出会自动附在下游提示词末尾。
+- 每个节点的最终产出写入共享上下文 `node:<节点标题>`。
+
+**权限默认值**（在适配器里改）：Claude `permissionMode: 'acceptEdits'`；Codex `sandboxMode: 'workspace-write'`、`approvalPolicy: 'never'`。所有 Agent 都在工作流设定的工作目录（默认 `~/AgentHub/workspace`）里工作。
+
+## 当前状态
+
+已验证：类型检查、构建、App 启动、界面渲染、Agent 状态检测、MCP 服务（initialize / tools/list / context_write 往返）。
+
+**尚未验证：**
+- 真实跑一次工作流（会消耗各家额度）。
+- Antigravity 适配器：`agentapi` 的输出格式还不清楚。目前是从输出里提取会话 UUID，再轮询 `get-conversation-metadata` 判断是否完成。第一次跑完后需要按实际输出修改 `looksFinished()`。
+- Antigravity 接入共享上下文：需要手动在 Antigravity 的 MCP 配置里加上 `http://127.0.0.1:47821/mcp`（平台不会自动改你的配置文件）。
+
+## 下一步
+
+1. 用一个小需求真实跑一遍示例流程，调好 Antigravity 适配器
+2. 每个 Agent 一个 git worktree，避免并行写冲突，并增加“合并”节点
+3. 工作流列表/新建/删除；运行历史持久化
+4. 节点级配置：模型、权限模式、超时、重试
+5. 用量与成本统计（Claude 结果里的 `total_cost_usd`、Codex 的 `usage`）

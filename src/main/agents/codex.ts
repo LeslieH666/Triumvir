@@ -1,0 +1,73 @@
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { Codex } from '@openai/codex-sdk';
+import type { AgentEvent, AgentHealth, TaskSpec } from '@shared/types';
+import { collaborationPreamble, type AgentAdapter, type RunContext } from './types';
+
+/** Codex：通过 @openai/codex-sdk 驱动（内置 codex 二进制），复用本机 ~/.codex 登录状态 */
+export class CodexAdapter implements AgentAdapter {
+  readonly id = 'codex' as const;
+
+  async health(): Promise<AgentHealth> {
+    const loggedIn = existsSync(join(homedir(), '.codex', 'auth.json')) || !!process.env.OPENAI_API_KEY;
+    return {
+      id: this.id,
+      installed: true, // SDK 自带 codex 二进制
+      loggedIn,
+      detail: loggedIn ? '使用本机 Codex 登录' : '未找到 ~/.codex/auth.json，请先登录 Codex',
+    };
+  }
+
+  async *run(task: TaskSpec, ctx: RunContext): AsyncIterable<AgentEvent> {
+    const codex = new Codex({
+      // 把平台 MCP 服务注入 Codex 配置（等价于 config.toml 中的 [mcp_servers.hub]）
+      config: { mcp_servers: { hub: { url: ctx.mcpUrl } } },
+    });
+    const opts = {
+      workingDirectory: task.cwd,
+      skipGitRepoCheck: true,
+      sandboxMode: 'workspace-write' as const,
+      approvalPolicy: 'never' as const,
+    };
+    const thread = task.resumeSessionId
+      ? codex.resumeThread(task.resumeSessionId, opts)
+      : codex.startThread(opts);
+
+    const { events } = await thread.runStreamed(collaborationPreamble(this.id) + task.prompt, {
+      signal: ctx.signal,
+    });
+
+    let threadId: string | undefined;
+    let lastMessage = '';
+    for await (const ev of events) {
+      switch (ev.type) {
+        case 'thread.started':
+          threadId = ev.thread_id;
+          yield { kind: 'session', sessionId: ev.thread_id };
+          break;
+        case 'item.completed': {
+          const item = ev.item;
+          if (item.type === 'agent_message') {
+            lastMessage = item.text;
+            yield { kind: 'text', text: item.text };
+          } else if (item.type === 'command_execution') {
+            yield { kind: 'tool', name: 'shell', detail: item.command };
+          } else if (item.type === 'file_change') {
+            yield { kind: 'tool', name: 'edit', detail: item.changes.map((c) => c.path).join(', ') };
+          } else if (item.type === 'mcp_tool_call') {
+            yield { kind: 'tool', name: `${item.server}.${item.tool}` };
+          } else if (item.type === 'error') {
+            yield { kind: 'error', text: item.message };
+          }
+          break;
+        }
+        case 'turn.failed':
+          throw new Error(`Codex 执行失败：${ev.error.message}`);
+        case 'error':
+          throw new Error(`Codex 错误：${ev.message}`);
+      }
+    }
+    yield { kind: 'done', output: lastMessage, sessionId: threadId ?? thread.id ?? undefined };
+  }
+}
