@@ -1,5 +1,5 @@
 import type { McpServerConfig } from '@anthropic-ai/claude-agent-sdk';
-import type { AgentEvent, AgentHealth, AgentId, TaskSpec } from '@shared/types';
+import type { AgentEvent, AgentHealth, AgentId, PermissionMode, TaskSpec } from '@shared/types';
 
 export interface RunContext {
   /** 平台本地 MCP 服务地址，Agent 通过它读写共享上下文 */
@@ -7,6 +7,8 @@ export interface RunContext {
   signal: AbortSignal;
   /** 需要批准的工具调用交给界面上的用户决定；未提供时一律拒绝 */
   requestPermission?(tool: string, input: Record<string, unknown>): Promise<boolean>;
+  /** 权限审批模式；决定各家原生的沙箱 / 放行级别（逐条审批仍走 requestPermission） */
+  permissionMode?: PermissionMode;
   /** 仅 Claude 使用：总负责人模式下的额外配置 */
   claude?: {
     systemPromptAppend?: string;
@@ -24,7 +26,11 @@ export interface AgentAdapter {
 }
 
 /** 给所有 Agent 的统一协作说明，附加在提示词前 */
-export function collaborationPreamble(agent: AgentId): string {
+export function collaborationPreamble(agent: AgentId, readOnly?: boolean): string {
+  // 只读任务（方案评审）：评审需要盲评，不能借共享上下文留下署名，也不需要读取别人的产出
+  if (readOnly) {
+    return `你是 Agent 协同平台中的 ${agent}。这是一个只读任务：只阅读与分析，不要创建或修改文件，不要运行命令，不要调用 hub 的 context_write。直接在最终回复中给出结果。\n\n`;
+  }
   return [
     `你是 Agent 协同平台中的 ${agent}，与其他 Agent 分工完成同一个项目。`,
     '平台提供名为 "hub" 的 MCP 服务：',

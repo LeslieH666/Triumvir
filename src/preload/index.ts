@@ -18,6 +18,11 @@ const api: HubApi = {
   setModel: (agent, choice) => ipcRenderer.invoke('settings:setModel', agent, choice),
   themeMode: () => ipcRenderer.invoke('settings:theme'),
   setThemeMode: (mode) => ipcRenderer.invoke('settings:setTheme', mode),
+  permissionMode: () => ipcRenderer.invoke('settings:permission'),
+  setPermissionMode: (mode) => ipcRenderer.invoke('settings:setPermission', mode),
+  roleSettings: () => ipcRenderer.invoke('settings:roles'),
+  setRoleSettings: (r) => ipcRenderer.invoke('settings:setRoles', r),
+  projectRoles: (ws) => ipcRenderer.invoke('settings:projectRoles', ws),
   contextList: (scope) => ipcRenderer.invoke('context:list', scope),
   contextSet: (key, value) => ipcRenderer.invoke('context:set', key, value),
   contextDelete: (key) => ipcRenderer.invoke('context:delete', key),
@@ -39,6 +44,9 @@ const api: HubApi = {
   respondPermission: (requestId, allow) => ipcRenderer.invoke('run:permission', requestId, allow),
   pickDirectory: () => ipcRenderer.invoke('app:pickDirectory'),
   appInfo: () => ipcRenderer.invoke('app:info'),
+  openPath: (ws, p) => ipcRenderer.invoke('app:openPath', ws, p),
+  revealPath: (ws, p) => ipcRenderer.invoke('app:revealPath', ws, p),
+  openUrl: (url) => ipcRenderer.invoke('app:openUrl', url),
 };
 
 contextBridge.exposeInMainWorld('hub', api);

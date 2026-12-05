@@ -6,6 +6,8 @@
 import { useState, type ReactNode } from 'react';
 import { AGENT_LABELS, type AgentId } from '@shared/types';
 import { AgentAvatar } from '../components/AgentAvatar';
+import { ArtifactCard } from '../components/ArtifactCard';
+import { PermissionPicker } from '../components/PermissionPicker';
 import {
   ActionCard,
   Banner,
@@ -183,6 +185,31 @@ function Board({ theme }: { theme: 'light' | 'dark' }): React.JSX.Element {
             <StatusDot tone="ok" />
           </div>
         </Card>
+      </Group>
+
+      <Group title="产物汇报">
+        <div className="gallery-artifact">
+          <ArtifactCard
+            workspace="/tmp/agent-hub-demo"
+            report={{
+              summary: '番茄钟小应用：计时、记录与今日统计',
+              run: [{ label: '启动服务', command: 'node server.js', url: 'http://localhost:3000' }],
+              packages: [{ path: 'dist/pomodoro-1.0.0.zip', label: 'pomodoro-1.0.0.zip' }],
+              files: [
+                { path: 'server.js', description: '后端：记录与查询接口' },
+                { path: 'public/index.html', description: '前端单页' },
+              ],
+            }}
+            changes={[
+              { path: 'public/index.html', status: 'added', lines: 214 },
+              { path: 'server.js', status: 'added', lines: 132 },
+              { path: 'package.json', status: 'modified', lines: 18 },
+            ]}
+          />
+        </div>
+        <div className="gallery-row">
+          <PermissionPicker />
+        </div>
       </Group>
 
       <Group title="菜单">

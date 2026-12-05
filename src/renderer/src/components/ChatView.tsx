@@ -5,7 +5,22 @@ import remarkGfm from 'remark-gfm';
 import { AgentAvatar } from './AgentAvatar';
 import { Composer } from './Composer';
 import { ModelPicker } from './ModelPicker';
-import { AGENT_LABELS, type AgentId, type NodeRunState, type RunEvent, type RunKind } from '@shared/types';
+import {
+  AGENT_LABELS,
+  DEFAULT_ROLES,
+  ROLE_LABELS,
+  type AgentId,
+  type ArtifactReport,
+  type FileChange,
+  type NodeRunState,
+  type Role,
+  type RoleAssignment,
+  type RoleScores,
+  type RunEvent,
+  type RunKind,
+} from '@shared/types';
+import { useAgentStore } from '../agentStore';
+import { ArtifactCard } from './ArtifactCard';
 
 export interface ChatNodeInfo {
   title: string;
@@ -47,7 +62,9 @@ type Item =
   | { kind: 'error'; nodeId: string; text: string }
   | { kind: 'node-end'; nodeId: string; state: 'done' | 'failed' | 'skipped' }
   | { kind: 'user'; nodeId: string; text: string }
-  | { kind: 'permission'; nodeId: string; requestId: string; tool: string; detail: string; result?: boolean };
+  | { kind: 'permission'; nodeId: string; requestId: string; tool: string; detail: string; result?: boolean }
+  | { kind: 'roles'; roles: RoleAssignment; source: 'default' | 'manual' | 'review' | 'project'; scores?: RoleScores; note?: string }
+  | { kind: 'artifacts'; workspace: string; report?: ArtifactReport; changes: FileChange[] };
 
 /** 对话模式：传统聊天界面。对话任务中用户直接与总负责人 Claude 交流；工作流运行则同步展示进度 */
 export function ChatView(props: Props): React.JSX.Element {
@@ -78,9 +95,7 @@ export function ChatView(props: Props): React.JSX.Element {
               <AgentAvatar agent="antigravity" size="lg" />
             </div>
             <div className="chat-empty-title">今天想让团队做点什么？</div>
-            <div className="muted chat-empty-sub">
-              Claude 作为总负责人与你对接并分工：Codex 负责后端，Gemini 负责文案和前端，Claude 终审后向你汇报。
-            </div>
+            <EmptyHint />
           </div>
         )}
         {items.map((it, i) => {
@@ -148,6 +163,57 @@ export function ChatView(props: Props): React.JSX.Element {
   );
 }
 
+const ROLE_ORDER: Role[] = ['frontend', 'backend', 'review'];
+
+function EmptyHint(): React.JSX.Element {
+  const { roles } = useAgentStore();
+  const r = roles.mode === 'manual' ? roles.manual : DEFAULT_ROLES;
+  const who = ROLE_ORDER.map((x) => `${AGENT_LABELS[r[x]]} 负责${ROLE_LABELS[x]}`).join('，');
+  return (
+    <div className="muted chat-empty-sub">
+      Claude 作为总负责人与你对接并分工：{who}
+      {roles.mode === 'auto' ? '（默认分工；较大需求会先做方案评审，按得分分工）' : ''}，Claude 终审后向你汇报。
+    </div>
+  );
+}
+
+const SOURCE_LABEL = { default: '默认分工', manual: '手动指定', review: '方案评审结果', project: '沿用项目评审' } as const;
+
+function RolesCard({ item }: { item: Extract<Item, { kind: 'roles' }> }): React.JSX.Element {
+  const scores = item.scores;
+  return (
+    <div className="roles-card">
+      <div className="roles-card-head">
+        <Icon name="users" size={14} />
+        <span>分工</span>
+        <span className="muted small">· {SOURCE_LABEL[item.source]}</span>
+        {item.note && <span className="muted small">· {item.note}</span>}
+      </div>
+      <div className="roles-card-body">
+        {ROLE_ORDER.map((r) => {
+          const a = item.roles[r];
+          const sc = scores?.[a];
+          const score = sc && r !== 'review' ? sc[r] : undefined;
+          return (
+            <span key={r} className="roles-chip">
+              <span className="muted">{ROLE_LABELS[r]}</span>
+              <AgentAvatar agent={a} size="sm" />
+              {AGENT_LABELS[a]}
+              {score !== undefined && <span className="roles-score">{score}</span>}
+            </span>
+          );
+        })}
+      </div>
+      {scores && item.source === 'review' && (
+        <div className="roles-card-scores muted small">
+          同行盲评平均分（前端 / 后端）：
+          {(Object.keys(scores) as AgentId[]).map((a) => `${AGENT_LABELS[a]} ${scores[a]!.frontend} / ${scores[a]!.backend}`).join('，')}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function AgentHeader({ node, isLead }: { node: ChatNodeInfo; isLead: boolean }): React.JSX.Element {
   return (
     <div className="msg-header">
@@ -181,6 +247,10 @@ function ChatItem({
   switch (item.kind) {
     case 'divider':
       return <div className="chat-divider">{item.text}</div>;
+    case 'roles':
+      return <RolesCard item={item} />;
+    case 'artifacts':
+      return <ArtifactCard workspace={item.workspace} report={item.report} changes={item.changes} />;
     case 'dispatch':
       // 对话任务：总负责人 Claude 分派给成员；工作流：平台派发给节点
       return isChat ? (
@@ -359,6 +429,17 @@ function toItems(events: RunEvent[], kind: RunKind | null): Item[] {
         break;
       case 'user-message':
         items.push({ kind: 'user', nodeId: ev.nodeId, text: ev.text });
+        break;
+      case 'roles-assigned': {
+        // 同一分工重复出现时不再显示（如每轮确认手动分工未变）
+        const prevRoles = [...items].reverse().find((x) => x.kind === 'roles');
+        const same = prevRoles?.kind === 'roles' && ROLE_ORDER.every((r) => prevRoles.roles[r] === ev.roles[r]);
+        if (!same || ev.source === 'review')
+          items.push({ kind: 'roles', roles: ev.roles, source: ev.source, scores: ev.scores, note: ev.note });
+        break;
+      }
+      case 'artifacts':
+        items.push({ kind: 'artifacts', workspace: ev.workspace, report: ev.report, changes: ev.changes });
         break;
       case 'permission-request':
         items.push({ kind: 'permission', nodeId: ev.nodeId, requestId: ev.requestId, tool: ev.tool, detail: ev.detail });

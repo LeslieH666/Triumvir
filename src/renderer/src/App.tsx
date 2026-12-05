@@ -19,6 +19,7 @@ import { AgentPanel } from './components/AgentPanel';
 import { ChatView, type ChatNodeInfo } from './components/ChatView';
 import { baseName } from './components/Composer';
 import { ContextPanel } from './components/ContextPanel';
+import { RolePanel } from './components/RolePanel';
 import { FlowNode, type FlowNodeData } from './components/FlowNode';
 import { HistorySidebar } from './components/HistorySidebar';
 import { ActionCard, Banner, Button, Chip, Icon, IconButton, Pill, RoundButton, Section, Segmented, StatusDot, nodeTone, runTone } from './ui';
@@ -34,7 +35,7 @@ const nodeTypes = { agent: FlowNode, human: FlowNode };
 /** 适配视图时四周留白（像素）：顶部让出查看提示，底部让出操作坞 */
 const FIT = { padding: { top: 72, right: 56, bottom: 150, left: 56 }, maxZoom: 1.05 };
 
-function usePersisted<T extends string | boolean>(key: string, initial: T): [T, (v: T) => void] {
+function usePersisted<T extends string | boolean | string[]>(key: string, initial: T): [T, (v: T) => void] {
   const [v, setV] = useState<T>(() => {
     const raw = localStorage.getItem(key);
     return raw === null ? initial : (JSON.parse(raw) as T);
@@ -64,6 +65,8 @@ export function App(): React.JSX.Element {
   const [error, setError] = useState<string | null>(null);
   // 新对话使用的工作区（记住上次的选择）
   const [chatWorkspace, setChatWorkspace] = usePersisted<string>('chatWorkspace', '');
+  /** 用户新建（打开）的项目：还没有对话时也显示在侧栏 */
+  const [projects, setProjects] = usePersisted<string[]>('projects', []);
 
   useEffect(() => {
     void window.hub.workflowList().then((list) => {
@@ -242,6 +245,13 @@ export function App(): React.JSX.Element {
     return [...new Set(list)].slice(0, 8);
   }, [chatWorkspace, runs]);
 
+  const newProject = async (): Promise<void> => {
+    const dir = await window.hub.pickDirectory();
+    if (!dir) return;
+    setProjects([dir, ...projects.filter((p) => p !== dir)]);
+    newChat(dir);
+  };
+
   const newChat = (workspace?: string): void => {
     if (workspace) setChatWorkspace(workspace);
     selectRun(null);
@@ -365,6 +375,9 @@ export function App(): React.JSX.Element {
               activeId={viewRunId}
               onSelect={openRun}
               onNew={newChat}
+              projects={projects}
+              onNewProject={() => void newProject()}
+              onRemoveProject={(ws) => setProjects(projects.filter((p) => p !== ws))}
               onRename={(id, t) => void window.hub.runsRename(id, t)}
               onDelete={(id) =>
                 void guard(async () => {
@@ -376,6 +389,7 @@ export function App(): React.JSX.Element {
           ) : (
             <>
               <AgentPanel />
+              <RolePanel workspace={viewRunId ? viewWorkspace : chatWorkspace} />
               <ThemePanel />
               <Section title="设计系统">
                 <Button variant="soft" icon="workflow" className="library-entry" onClick={() => setMainView('library')}>

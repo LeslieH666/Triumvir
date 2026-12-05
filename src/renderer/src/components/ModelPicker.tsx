@@ -1,11 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
-import { AGENT_LABELS, type AgentId } from '@shared/types';
+import { AGENT_LABELS, ROLE_LABELS, type AgentId, type Role } from '@shared/types';
 import { currentEffort, currentModel, modelLabel, refreshModels, setAgentModel, useAgentStore } from '../agentStore';
 import { Button, Icon, Menu, MenuLabel } from '../ui';
 import { AgentAvatar } from './AgentAvatar';
 
 const ORDER: AgentId[] = ['claude', 'codex', 'antigravity'];
-const ROLE: Record<AgentId, string> = { claude: '总负责人', codex: '后端', antigravity: '文案与前端' };
 
 /** 输入框底部：显示三家当前模型，点击展开逐个切换 */
 export function ModelPicker(): React.JSX.Element {
@@ -114,7 +113,7 @@ export function ModelRow({ agent, compact }: { agent: AgentId; compact?: boolean
       <AgentAvatar agent={agent} />
       <div className="model-row-text">
         <div>
-          {AGENT_LABELS[agent]} <span className="muted small">· {ROLE[agent]}</span>
+          {AGENT_LABELS[agent]} {roleText(store, agent) && <span className="muted small">· {roleText(store, agent)}</span>}
         </div>
         <div className="muted small model-row-desc">{current?.description ?? ''}</div>
       </div>
@@ -124,4 +123,13 @@ export function ModelRow({ agent, compact }: { agent: AgentId; compact?: boolean
       </div>
     </div>
   );
+}
+
+/** 模型列表中的职责说明：手动分工时显示指定的职责；自动分工时职责由系统按任务判定 */
+function roleText(store: ReturnType<typeof useAgentStore>, agent: AgentId): string {
+  const parts = agent === 'claude' ? ['总负责人'] : [];
+  if (store.roles.mode === 'manual') {
+    for (const r of Object.keys(ROLE_LABELS) as Role[]) if (store.roles.manual[r] === agent) parts.push(ROLE_LABELS[r]);
+  }
+  return parts.join(' · ');
 }

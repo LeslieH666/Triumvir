@@ -1,14 +1,31 @@
 import { useSyncExternalStore } from 'react';
-import type { AgentId, AgentModels, ModelChoice, ModelOption, ModelSettings } from '@shared/types';
+import {
+  DEFAULT_ROLES,
+  type AgentId,
+  type AgentModels,
+  type ModelChoice,
+  type ModelOption,
+  type ModelSettings,
+  type PermissionMode,
+  type RoleSettings,
+} from '@shared/types';
 
 /** 头像、可选模型、模型选择：全局共享，首次使用时从主进程加载 */
 interface State {
   icons: Partial<Record<AgentId, string>>;
   models: AgentModels | null;
   settings: ModelSettings;
+  permission: PermissionMode;
+  roles: RoleSettings;
 }
 
-let state: State = { icons: {}, models: null, settings: {} };
+let state: State = {
+  icons: {},
+  models: null,
+  settings: {},
+  permission: 'auto',
+  roles: { mode: 'auto', manual: { ...DEFAULT_ROLES } },
+};
 const listeners = new Set<() => void>();
 let loaded = false;
 
@@ -23,6 +40,18 @@ function load(): void {
   void window.hub.agentIcons().then((icons) => set({ icons }));
   void window.hub.modelSettings().then((settings) => set({ settings }));
   void window.hub.agentModels().then((models) => set({ models }));
+  void window.hub.permissionMode().then((permission) => set({ permission }));
+  void window.hub.roleSettings().then((roles) => set({ roles }));
+}
+
+export async function setPermissionMode(mode: PermissionMode): Promise<void> {
+  set({ permission: mode });
+  set({ permission: await window.hub.setPermissionMode(mode) });
+}
+
+export async function setRoleSettings(r: RoleSettings): Promise<void> {
+  set({ roles: r });
+  set({ roles: await window.hub.setRoleSettings(r) });
 }
 
 function subscribe(l: () => void): () => void {

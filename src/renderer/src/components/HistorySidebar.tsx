@@ -9,6 +9,11 @@ interface Props {
   onSelect(id: string): void;
   /** 新对话；传入工作区则在该项目中新建 */
   onNew(workspace?: string): void;
+  /** 新建项目（选择或创建一个文件夹） */
+  onNewProject(): void;
+  /** 用户新建、尚无对话的项目 */
+  projects: string[];
+  onRemoveProject(workspace: string): void;
   onRename(id: string, title: string): void;
   onDelete(id: string): void;
 }
@@ -22,7 +27,7 @@ const STATUS_LABEL: Record<RunStatus, string> = {
 };
 
 /** 主流 Agent 应用式的会话历史：按项目（工作区）分组、搜索、重命名、删除 */
-export function HistorySidebar({ runs, activeId, onSelect, onNew, onRename, onDelete }: Props): React.JSX.Element {
+export function HistorySidebar({ runs, activeId, onSelect, onNew, onNewProject, projects, onRemoveProject, onRename, onDelete }: Props): React.JSX.Element {
   const [q, setQ] = useState('');
   const [editing, setEditing] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
@@ -34,13 +39,15 @@ export function HistorySidebar({ runs, activeId, onSelect, onNew, onRename, onDe
       ? runs.filter((r) => r.title.toLowerCase().includes(kw) || r.workflowName.toLowerCase().includes(kw))
       : runs;
     // runs 已按更新时间倒序，项目顺序即最近活跃顺序
-    const map = new Map<string, RunSummary[]>();
+    let map = new Map<string, RunSummary[]>();
     for (const r of filtered) {
       const g = r.workspace ?? '未知项目';
       map.set(g, [...(map.get(g) ?? []), r]);
     }
+    // 新建但还没有对话的项目放在最前
+    if (!kw) for (const p of [...projects].reverse()) if (!map.has(p)) map = new Map([[p, []], ...map]);
     return [...map];
-  }, [runs, q]);
+  }, [runs, q, projects]);
 
   const commit = (id: string): void => {
     if (draft.trim()) onRename(id, draft.trim());
@@ -57,11 +64,16 @@ export function HistorySidebar({ runs, activeId, onSelect, onNew, onRename, onDe
         <input placeholder="搜索历史" value={q} onChange={(e) => setQ(e.target.value)} />
       </label>
       <div className="history-list">
-        {runs.length === 0 && (
+        {!q.trim() && (
+          <div className="history-section-label history-section-head">
+            <span>项目</span>
+            <IconButton size="sm" icon="folderPlus" label="新建项目（选择或创建文件夹）" onClick={onNewProject} />
+          </div>
+        )}
+        {runs.length === 0 && projects.length === 0 && (
           <div className="muted history-empty">还没有运行记录。在下方输入框描述需求，或到画布中运行工作流。</div>
         )}
         {runs.length > 0 && groups.length === 0 && <div className="muted history-empty">没有匹配的记录</div>}
-        {groups.length > 0 && <div className="history-section-label">项目</div>}
         {groups.map(([ws, all]) => {
           const open = expanded[ws] || !!q.trim();
           const items = open ? all : all.slice(0, 5);
@@ -78,6 +90,14 @@ export function HistorySidebar({ runs, activeId, onSelect, onNew, onRename, onDe
                   onClick={() => onNew(ws)}
                 />
               </div>
+              {all.length === 0 && (
+                <div className="history-project-empty">
+                  暂无对话
+                  <Button variant="link" onClick={() => onRemoveProject(ws)}>
+                    移除
+                  </Button>
+                </div>
+              )}
               {items.map((r) => (
                 <div
                   key={r.id}

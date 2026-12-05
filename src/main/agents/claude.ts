@@ -26,16 +26,18 @@ export class ClaudeAdapter implements AgentAdapter {
 
     const extra = ctx.claude ?? {};
     const q = query({
-      prompt: (extra.skipPreamble ? '' : collaborationPreamble(this.id)) + task.prompt,
+      prompt: (extra.skipPreamble ? '' : collaborationPreamble(this.id, task.readOnly)) + task.prompt,
       options: {
         cwd: task.cwd,
         resume: task.resumeSessionId,
         model: task.model,
         effort: task.effort as 'low' | 'medium' | 'high' | 'xhigh' | 'max' | undefined,
-        // acceptEdits 自动放行文件编辑；共享上下文、团队工具和只读工具直接放行；
-        // 其余（如运行命令）通过 canUseTool 交给界面上的用户批准
-        permissionMode: 'acceptEdits',
+        // ask：编辑文件和运行命令都经 canUseTool 交给界面批准；
+        // auto：编辑自动放行，命令仍经 canUseTool（平台按风险决定是否询问）；full：全部放行。
+        // 共享上下文、团队工具和只读工具始终直接放行
+        ...claudePermissions(task.readOnly ? 'ask' : ctx.permissionMode),
         allowedTools: ['mcp__hub', 'mcp__team', 'Read', 'Glob', 'Grep'],
+        disallowedTools: task.readOnly ? ['Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'Bash'] : undefined,
         canUseTool: async (toolName, input) => {
           const ok = ctx.requestPermission ? await ctx.requestPermission(toolName, input) : false;
           return ok
@@ -57,6 +59,15 @@ export class ClaudeAdapter implements AgentAdapter {
       yield* translate(msg);
     }
   }
+}
+
+function claudePermissions(mode: RunContext['permissionMode']): {
+  permissionMode: 'default' | 'acceptEdits' | 'bypassPermissions';
+  allowDangerouslySkipPermissions?: boolean;
+} {
+  if (mode === 'full') return { permissionMode: 'bypassPermissions', allowDangerouslySkipPermissions: true };
+  if (mode === 'ask') return { permissionMode: 'default' };
+  return { permissionMode: 'acceptEdits' };
 }
 
 function* translate(msg: SDKMessage): Generator<AgentEvent> {

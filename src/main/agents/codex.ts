@@ -26,7 +26,8 @@ export class CodexAdapter implements AgentAdapter {
       // network_access：允许沙箱内联网（npm install 等）
       config: {
         mcp_servers: { hub: { url: ctx.mcpUrl, default_tools_approval_mode: 'approve' } },
-        sandbox_workspace_write: { network_access: true },
+        // 「始终需要审批」时不允许沙箱联网
+        sandbox_workspace_write: { network_access: ctx.permissionMode !== 'ask' },
       },
     });
     const opts = {
@@ -34,14 +35,20 @@ export class CodexAdapter implements AgentAdapter {
       skipGitRepoCheck: true,
       model: task.model,
       modelReasoningEffort: task.effort as ThreadOptions['modelReasoningEffort'],
-      sandboxMode: 'workspace-write' as const,
+      // Codex SDK 以非交互方式运行，无法逐条弹窗审批，用沙箱级别对应权限模式：
+      // 只读评审 → read-only；ask / auto → 只能写工作区；full → 不设沙箱
+      sandboxMode: (task.readOnly
+        ? 'read-only'
+        : ctx.permissionMode === 'full'
+          ? 'danger-full-access'
+          : 'workspace-write') as ThreadOptions['sandboxMode'],
       approvalPolicy: 'never' as const,
     };
     const thread = task.resumeSessionId
       ? codex.resumeThread(task.resumeSessionId, opts)
       : codex.startThread(opts);
 
-    const { events } = await thread.runStreamed(collaborationPreamble(this.id) + task.prompt, {
+    const { events } = await thread.runStreamed(collaborationPreamble(this.id, task.readOnly) + task.prompt, {
       signal: ctx.signal,
     });
 

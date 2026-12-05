@@ -202,3 +202,4 @@ button.ui-chip:disabled { cursor: default; }
 .gallery-menu .ui-menu.gallery-menu-static { position: static; animation: none; max-width: 100%; }
 .gallery-icons { display: flex; flex-wrap: wrap; gap: 4px; color: var(--text-2); }
 .gallery-icons > span { width: 30px; height: 30px; display: inline-flex; align-items: center; justify-content: center; border-radius: var(--radius-sm); background: var(--bg-sunken); }
+.gallery-artifact .artifact-card { margin: 0; }

@@ -56,7 +56,7 @@ export class AntigravityAdapter implements AgentAdapter {
 
     // Antigravity 外部创建的对话不属于任何项目：文件需要用绝对路径写入工作目录（已验证可行）
     const prompt =
-      collaborationPreamble(this.id) +
+      collaborationPreamble(this.id, task.readOnly) +
       `工作目录：${task.cwd}\n所有文件都用绝对路径读写在该目录下（例如 ${task.cwd}/web/index.html），不要写到其他位置。\n\n` +
       task.prompt;
 

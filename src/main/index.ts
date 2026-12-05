@@ -1,8 +1,8 @@
-import { app, BrowserWindow, dialog, ipcMain, nativeTheme } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, nativeTheme, shell } from 'electron';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
-import type { AgentId, ModelChoice, ThemeMode, Workflow } from '@shared/types';
+import { isAbsolute, join, relative, resolve } from 'node:path';
+import type { AgentId, ModelChoice, PermissionMode, RoleSettings, ThemeMode, Workflow } from '@shared/types';
 import { agentIcons } from './agents/icons';
 import { listModels, resolveModel } from './agents/models';
 import { adapters } from './agents/registry';
@@ -44,12 +44,15 @@ async function bootstrap(): Promise<void> {
   // 外观由 nativeTheme 决定：界面 CSS 跟随 prefers-color-scheme，原生控件与窗口背景也随之切换
   nativeTheme.themeSource = settings.theme();
 
-  const engine = new WorkflowEngine(
-    store,
-    () => mcpUrl,
-    (runId) => runs.chatInfo(runId),
-    (agent) => resolveModel(agent, settings.choice(agent)),
-  );
+  const engine = new WorkflowEngine(store, () => mcpUrl, (runId) => runs.chatInfo(runId), {
+    model: (agent) => resolveModel(agent, settings.choice(agent)),
+    permissionMode: () => settings.permissionMode(),
+    roles: () => settings.roles(),
+    projectRoles: (ws) => settings.projectRoles(ws),
+    setProjectRoles: (ws, v) => settings.setProjectRoles(ws, v),
+    contextFor: (runId) => contexts.scope(runId),
+    dropContext: (scope) => contexts.drop(scope),
+  });
   engine.on('event', (ev) => {
     runs.record(ev); // 先落盘，再推送给界面
     send('run:event', ev);
@@ -67,6 +70,21 @@ async function bootstrap(): Promise<void> {
     nativeTheme.themeSource = mode;
     return settings.setTheme(mode);
   });
+
+  ipcMain.handle('settings:permission', () => settings.permissionMode());
+  ipcMain.handle('settings:setPermission', (_e, mode: PermissionMode) => {
+    if (!['ask', 'auto', 'full'].includes(mode)) throw new Error(`未知权限模式：${mode}`);
+    return settings.setPermissionMode(mode);
+  });
+  ipcMain.handle('settings:roles', () => settings.roles());
+  ipcMain.handle('settings:setRoles', (_e, r: RoleSettings) => {
+    const ids = ['claude', 'codex', 'antigravity'];
+    const vals = [r?.manual?.frontend, r?.manual?.backend, r?.manual?.review];
+    if (!['auto', 'manual'].includes(r?.mode) || !vals.every((v) => ids.includes(v)))
+      throw new Error('分工设置无效');
+    return settings.setRoles({ mode: r.mode, manual: r.manual });
+  });
+  ipcMain.handle('settings:projectRoles', (_e, ws: string) => settings.projectRoles(ws) ?? null);
 
   // ---- 共享上下文 ----
   ipcMain.handle('context:list', (_e, scope?: string) => contexts.scope(scope).list());
@@ -119,6 +137,25 @@ async function bootstrap(): Promise<void> {
     return r.canceled ? null : r.filePaths[0];
   });
   ipcMain.handle('app:info', () => ({ mcpUrl, defaultWorkspace }));
+
+  // ---- 产物：打开文件 / 在访达中显示 / 打开本地服务地址 ----
+  // 路径来自 Agent 的申报，只允许工作区内的路径
+  const inside = (workspace: string, p: string): string => {
+    const full = resolve(workspace, p);
+    const rel = relative(resolve(workspace), full);
+    if (rel.startsWith('..') || isAbsolute(rel)) throw new Error('只能打开工作区内的文件');
+    if (!existsSync(full)) throw new Error(`文件不存在：${p}`);
+    return full;
+  };
+  ipcMain.handle('app:openPath', async (_e, workspace: string, p: string) => {
+    const err = await shell.openPath(inside(workspace, p));
+    if (err) throw new Error(err);
+  });
+  ipcMain.handle('app:revealPath', (_e, workspace: string, p: string) => shell.showItemInFolder(inside(workspace, p)));
+  ipcMain.handle('app:openUrl', (_e, url: string) => {
+    if (!/^https?:\/\//i.test(url)) throw new Error('只能打开 http(s) 地址');
+    return shell.openExternal(url);
+  });
 }
 
 function createWindow(): void {

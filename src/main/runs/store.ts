@@ -9,13 +9,15 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
-import type { AgentId, RunDetail, RunEvent, RunNodeRecord, RunSummary, Workflow } from '@shared/types';
+import type { AgentId, RoleAssignment, RunDetail, RunEvent, RunNodeRecord, RunSummary, Workflow } from '@shared/types';
 
 export interface ChatInfo {
   workspace: string;
   leadSessionId?: string;
   /** 已分派的子任务：nodeId -> 记录（含原生会话 ID，用于 continue_task） */
   tasks: Record<string, RunNodeRecord>;
+  /** 本对话已确定的分工 */
+  roles?: RoleAssignment;
 }
 
 interface RunMeta {
@@ -23,6 +25,7 @@ interface RunMeta {
   workspace: string;
   workflow: Workflow;
   nodes: Record<string, RunNodeRecord>;
+  roles?: RoleAssignment;
 }
 
 /**
@@ -108,7 +111,7 @@ export class RunStore extends EventEmitter {
     if (!meta || meta.summary.kind !== 'chat') return null;
     const tasks: Record<string, RunNodeRecord> = {};
     for (const [id, n] of Object.entries(meta.nodes)) if (id !== 'lead') tasks[id] = n;
-    return { workspace: meta.workspace, leadSessionId: meta.nodes.lead?.sessionId, tasks };
+    return { workspace: meta.workspace, leadSessionId: meta.nodes.lead?.sessionId, tasks, roles: meta.roles };
   }
 
   rename(id: string, title: string): void {
@@ -176,6 +179,9 @@ export class RunStore extends EventEmitter {
         if (sid && m.nodes[ev.nodeId]) m.nodes[ev.nodeId].sessionId = sid;
         break;
       }
+      case 'roles-assigned':
+        m.roles = ev.roles;
+        break;
       case 'user-message':
         summaryChanged = true; // 追问会把这条记录顶到列表最前
         break;

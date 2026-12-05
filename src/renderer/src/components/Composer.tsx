@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Chip, Menu, MenuItem, MenuLabel, MenuSeparator, RoundButton } from '../ui';
+import { PermissionPicker } from './PermissionPicker';
 
 export interface ComposerTarget {
   id: string;
@@ -136,6 +137,7 @@ export function Composer(props: Props): React.JSX.Element {
             <span className="composer-footer">{props.footer}</span>
           )}
           <div className="composer-spacer" />
+          <PermissionPicker />
           {busy && props.onStop ? (
             <RoundButton icon="stop" tone="stop" label="停止" onClick={props.onStop} />
           ) : (

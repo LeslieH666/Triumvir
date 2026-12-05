@@ -1,4 +1,4 @@
-import type { AgentHealth, AgentId, AgentModels, ContextEntry, ModelChoice, ModelSettings, RunDetail, RunEvent, RunSummary, ThemeMode, Workflow } from '../shared/types';
+import type { AgentHealth, AgentId, AgentModels, ContextEntry, ModelChoice, ModelSettings, PermissionMode, RoleAssignment, RoleScores, RoleSettings, RunDetail, RunEvent, RunSummary, ThemeMode, Workflow } from '../shared/types';
 
 export interface HubApi {
   agentsHealth(): Promise<AgentHealth[]>;
@@ -9,6 +9,12 @@ export interface HubApi {
   setModel(agent: AgentId, choice: ModelChoice): Promise<ModelSettings>;
   themeMode(): Promise<ThemeMode>;
   setThemeMode(mode: ThemeMode): Promise<ThemeMode>;
+  permissionMode(): Promise<PermissionMode>;
+  setPermissionMode(mode: PermissionMode): Promise<PermissionMode>;
+  roleSettings(): Promise<RoleSettings>;
+  setRoleSettings(r: RoleSettings): Promise<RoleSettings>;
+  /** 某个项目最近一次方案评审得出的分工 */
+  projectRoles(workspace: string): Promise<{ roles: RoleAssignment; scores?: RoleScores; at: number } | null>;
   /** scope：对话任务的 runId；省略为全局 */
   contextList(scope?: string): Promise<ContextEntry[]>;
   contextSet(key: string, value: string): Promise<ContextEntry>;
@@ -31,6 +37,10 @@ export interface HubApi {
   respondPermission(requestId: string, allow: boolean): Promise<void>;
   pickDirectory(): Promise<string | null>;
   appInfo(): Promise<{ mcpUrl: string; defaultWorkspace: string }>;
+  /** 产物操作：路径相对工作区，只允许工作区内 */
+  openPath(workspace: string, path: string): Promise<void>;
+  revealPath(workspace: string, path: string): Promise<void>;
+  openUrl(url: string): Promise<void>;
 }
 
 declare global {
