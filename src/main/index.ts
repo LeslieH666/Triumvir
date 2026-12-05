@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, nativeTheme, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, nativeTheme, screen, shell } from 'electron';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -22,6 +22,7 @@ import { sampleWorkflow } from './workflow/sample';
  * 数据目录沿用改名前的 agent-hub，保留已有的历史、设置与共享上下文。
  */
 const IS_DEV = !app.isPackaged;
+const IS_MAC = process.platform === 'darwin';
 const MCP_PORT = Number(process.env.AGENT_HUB_MCP_PORT ?? (IS_DEV ? 47831 : 47821));
 
 app.setName(IS_DEV ? 'Triumvir Dev' : 'Triumvir');
@@ -32,7 +33,7 @@ app.setPath('userData', join(app.getPath('appData'), IS_DEV ? 'agent-hub-dev' : 
  * Agent 运行命令会失败。启动时从用户的登录 shell 读取完整 PATH。
  */
 function loadShellPath(): void {
-  if (process.platform !== 'darwin') return;
+  if (!IS_MAC) return;
   try {
     const shellBin = process.env.SHELL || '/bin/zsh';
     const out = execFileSync(shellBin, ['-ilc', 'printf "__PATH__%s__PATH__" "$PATH"'], {
@@ -130,6 +131,7 @@ async function bootstrap(): Promise<void> {
   ipcMain.handle('settings:setTheme', (_e, mode: ThemeMode) => {
     if (!['system', 'light', 'dark'].includes(mode)) throw new Error(`未知外观：${mode}`);
     nativeTheme.themeSource = mode;
+    syncTitleBarOverlay();
     return settings.setTheme(mode);
   });
 
@@ -220,14 +222,37 @@ async function bootstrap(): Promise<void> {
   });
 }
 
+function titleBarOverlay() {
+  // 与 renderer 的 --bg-side 和主要文字颜色保持一致。
+  return nativeTheme.shouldUseDarkColors
+    ? { height: 52, color: '#121211', symbolColor: '#ecebe6' }
+    : { height: 52, color: '#f5f4f0', symbolColor: '#1c1b19' };
+}
+
+function syncTitleBarOverlay(): void {
+  if (!IS_MAC && win && !win.isDestroyed()) win.setTitleBarOverlay(titleBarOverlay());
+}
+
 function createWindow(): void {
+  const { workArea, workAreaSize } = screen.getPrimaryDisplay();
+  const width = Math.min(1440, workAreaSize.width);
+  const height = Math.min(900, workAreaSize.height);
+  const x = workArea.x + Math.floor((workArea.width - width) / 2);
+  const y = workArea.y + Math.floor((workArea.height - height) / 2);
   win = new BrowserWindow({
-    width: 1440,
-    height: 900,
+    width,
+    height,
     title: IS_DEV ? 'Triumvir Dev' : 'Triumvir',
     icon: existsSync(iconPath) ? iconPath : undefined,
-    titleBarStyle: 'hiddenInset',
-    trafficLightPosition: { x: 16, y: 17 },
+    ...(IS_MAC
+      ? { titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 16, y: 17 } } as const
+      : {
+        x,
+        y,
+        titleBarStyle: 'hidden',
+        titleBarOverlay: titleBarOverlay(),
+        autoHideMenuBar: true,
+      } as const),
     backgroundColor: nativeTheme.shouldUseDarkColors ? '#161719' : '#f7f7f5',
     webPreferences: {
       preload: join(import.meta.dirname, '../preload/index.mjs'),
@@ -235,22 +260,36 @@ function createWindow(): void {
       contextIsolation: true,
     },
   });
+  if (process.platform === 'win32') {
+    // 缩放后的原生窗口边框可能让实际外框比构造参数略大。
+    const actual = win.getBounds();
+    if (actual.width > width || actual.height > height) {
+      win.setBounds({
+        x,
+        y,
+        width: width - Math.max(0, actual.width - width),
+        height: height - Math.max(0, actual.height - height),
+      });
+    }
+  }
+  if (!IS_MAC) win.setMenuBarVisibility(false);
   if (process.env.ELECTRON_RENDERER_URL) void win.loadURL(process.env.ELECTRON_RENDERER_URL);
   else void win.loadFile(join(import.meta.dirname, '../renderer/index.html'));
 }
 
 app.whenReady().then(async () => {
-  if (process.platform === 'darwin' && !app.isPackaged && existsSync(iconPath)) app.dock?.setIcon(iconPath);
+  if (IS_MAC && !app.isPackaged && existsSync(iconPath)) app.dock?.setIcon(iconPath);
   try {
     await bootstrap();
   } catch (err) {
     dialog.showErrorBox('Triumvir 启动失败', String(err));
   }
   createWindow();
+  if (!IS_MAC) nativeTheme.on('updated', syncTitleBarOverlay);
   app.on('activate', () => BrowserWindow.getAllWindows().length === 0 && createWindow());
 });
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') app.quit();
+  if (!IS_MAC) app.quit();
 });
 

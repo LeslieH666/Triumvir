@@ -59,7 +59,7 @@ export function parseCodexRolloutQuota(limits: RateLimits<RolloutWindow> | null,
 
 async function readAppServer(bin: string, signal: AbortSignal): Promise<Parameters<typeof parseCodexQuota>[0]> {
   signal.throwIfAborted();
-  const child = spawn(bin, ['app-server'], { stdio: ['pipe', 'pipe', 'ignore'] });
+  const child = spawn(bin, ['app-server'], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
   const closed = new Promise<void>((resolve) => child.once('close', resolve));
   try {
@@ -175,7 +175,7 @@ export async function fetchCodexQuota(signal: AbortSignal): Promise<AgentQuota> 
   }
   return {
     agent: 'codex', ok: false,
-    error: bin ? '获取失败，请运行 codex 登录后刷新' : '未找到 Codex 运行时，请重装依赖',
+    error: bin ? '获取失败，请在终端运行 codex login 后刷新' : '未找到 Codex 运行时，请重装依赖',
     fetchedAt: Date.now(),
   };
 }

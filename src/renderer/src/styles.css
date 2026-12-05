@@ -35,6 +35,13 @@
 }
 .toolbar > * { -webkit-app-region: no-drag; }
 .toolbar .spacer { flex: 1; -webkit-app-region: drag; align-self: stretch; }
+/* Windows / Linux：左侧没有红绿灯；右侧是 titleBarOverlay 绘制的系统窗口按钮，
+   按 Window Controls Overlay 的可用标题栏区域留出空间（取不到时回退 138px） */
+[data-platform='win32'] .toolbar,
+[data-platform='linux'] .toolbar {
+  padding-left: 10px;
+  padding-right: calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, calc(100vw - 138px)) + 8px);
+}
 .toolbar-title { display: flex; align-items: center; gap: 8px; min-width: 0; margin-left: 4px; }
 .toolbar-title-text { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 560px; }
 .wf-name { width: 240px; font-weight: 600; background: transparent; border-color: transparent; padding: 4px 8px; }
@@ -331,6 +338,17 @@ div.model-row.compact select { padding: 4px 6px; font-size: var(--text-sm); back
 .app.view-library { grid-template-columns: 264px 1fr; }
 .app.view-library.left-collapsed { grid-template-columns: 1fr; }
 .app.view-library .rightbar { display: none; }
+/* 较窄窗口（如 Windows 125%/150% 缩放下的笔记本屏幕）：收窄两侧栏，避免右侧面板被截断 */
+@media (max-width: 1280px) {
+  .app { grid-template-columns: 232px 1fr 268px; }
+  .app.left-collapsed { grid-template-columns: 1fr 268px; }
+  .app.view-library { grid-template-columns: 232px 1fr; }
+}
+@media (max-width: 1040px) {
+  .app { grid-template-columns: 208px 1fr 240px; }
+  .app.left-collapsed { grid-template-columns: 1fr 240px; }
+  .app.view-library { grid-template-columns: 208px 1fr; }
+}
 
 /* ============ 项目列表 ============ */
 .history-section-head { display: flex; align-items: center; justify-content: space-between; padding-right: 2px; }

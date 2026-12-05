@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import type { AgentId, AgentModels, EffortOption, ModelChoice, ModelOption } from '@shared/types';
-import { languageServerCall } from './antigravity';
+import { languageServerCall, type Endpoint } from './antigravity';
 
 const execFileP = promisify(execFile);
 const requireFromHere = createRequire(import.meta.url);
@@ -88,10 +88,12 @@ async function claudeModels(): Promise<ModelOption[]> {
 
 async function codexModels(): Promise<ModelOption[]> {
   const bin = codexBinary();
-  const fallback: ModelOption[] = [{ value: '', label: '默认', description: '跟随 ~/.codex/config.toml' }];
+  const fallback: ModelOption[] = [{ value: '', label: '默认', description: '跟随 Codex 设置' }];
   if (!bin) return fallback;
   try {
-    const { stdout } = await execFileP(bin, ['debug', 'models'], { timeout: 20000, maxBuffer: 20 * 1024 * 1024 });
+    const { stdout } = await execFileP(bin, ['debug', 'models'], {
+      timeout: 20000, maxBuffer: 20 * 1024 * 1024, windowsHide: true,
+    });
     const data = JSON.parse(stdout) as {
       models: {
         slug: string;
@@ -117,7 +119,7 @@ async function codexModels(): Promise<ModelOption[]> {
       ...(base ? toOption(base) : {}),
       value: '',
       label: '默认',
-      description: `跟随 ~/.codex/config.toml${configured ? `（${base?.display_name ?? configured}）` : ''}`,
+      description: `跟随 Codex 设置${configured ? `（${base?.display_name ?? configured}）` : ''}`,
     };
     return [def, ...listed.map(toOption)];
   } catch {
@@ -136,10 +138,12 @@ function codexConfiguredModel(): string | undefined {
 /** SDK 自带的 codex 二进制：node_modules/@openai/codex-<平台>-<架构>/vendor/<triple>/bin/codex */
 export function codexBinary(): string | null {
   try {
-    const pkgDir = dirname(requireFromHere.resolve(`@openai/codex-${process.platform}-${process.arch}/package.json`));
+    const sdkRequire = createRequire(import.meta.resolve('@openai/codex-sdk'));
+    const codexRequire = createRequire(sdkRequire.resolve('@openai/codex/package.json'));
+    const pkgDir = dirname(codexRequire.resolve(`@openai/codex-${process.platform}-${process.arch}/package.json`));
     const vendor = join(pkgDir, 'vendor');
     for (const triple of readdirSync(vendor)) {
-      const bin = join(vendor, triple, 'bin', 'codex');
+      const bin = join(vendor, triple, 'bin', process.platform === 'win32' ? 'codex.exe' : 'codex');
       if (existsSync(bin)) return bin;
     }
   } catch {
@@ -162,13 +166,14 @@ const LEVEL = /^(.*?)\s*\((low|medium|high|xhigh|max)\)$/i;
  * 与 Antigravity 模型选择器一致：GetCascadeModelConfigData 的 clientModelConfigs。
  * “Gemini 4 Neon (High)” 拆成模型 “Gemini 4 Neon” + 思考强度 “High”；只保留 Gemini 系列（Claude 由 Claude 自己负责）。
  */
-export async function geminiModels(signal?: AbortSignal): Promise<ModelOption[]> {
+export async function geminiModels(signal?: AbortSignal, endpoint?: Endpoint): Promise<ModelOption[]> {
   const head: ModelOption = { value: '', label: '默认', description: '跟随 Antigravity 设置' };
   let configs: ClientModelConfig[];
   try {
-    configs = (await languageServerCall<{ clientModelConfigs?: ClientModelConfig[] }>('GetCascadeModelConfigData', {}, signal))
+    configs = (await languageServerCall<{ clientModelConfigs?: ClientModelConfig[] }>('GetCascadeModelConfigData', {}, signal, endpoint))
       .clientModelConfigs ?? [];
   } catch {
+    signal?.throwIfAborted();
     return [head, ...GEMINI_FALLBACK];
   }
   const families = new Map<string, ModelOption>();

@@ -11,6 +11,7 @@ const on =
   };
 
 const api: HubApi = {
+  platform: process.platform,
   agentsHealth: () => ipcRenderer.invoke('agents:health'),
   agentIcons: () => ipcRenderer.invoke('agents:icons'),
   agentModels: (refresh) => ipcRenderer.invoke('agents:models', refresh),

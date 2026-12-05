@@ -1,9 +1,31 @@
 import { existsSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { query, type SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import type { AgentEvent, AgentHealth, TaskSpec } from '@shared/types';
+import { CLAUDE_LOGIN_ERROR, claudeToken } from '../quota/claude';
 import { collaborationPreamble, type AgentAdapter, type RunContext } from './types';
+
+const CLAUDE_PROVIDERS = ['BEDROCK', 'VERTEX', 'FOUNDRY', 'MANTLE', 'ANTHROPIC_AWS', 'ANTHROPIC_GOOGLE_CLOUD'];
+
+async function hasWindowsLogin(): Promise<boolean> {
+  const hasValue = (value: unknown): boolean => typeof value === 'string' && !!value.trim();
+  const hasProvider = (env?: Record<string, unknown> | null): boolean =>
+    CLAUDE_PROVIDERS.some((provider) => /^(1|true|yes|on)$/i.test(String(env?.['CLAUDE_CODE_USE_' + provider] ?? '')));
+  const hasKey = (env?: Record<string, unknown> | null): boolean =>
+    ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN'].some((key) => hasValue(env?.[key]));
+  if (hasKey(process.env) || hasProvider(process.env)) return true;
+  try {
+    const configDir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude');
+    const contents = await readFile(join(configDir, 'settings.json'), 'utf8');
+    const settings = JSON.parse(contents.replace(/^\uFEFF/, '')) as { env?: Record<string, unknown>; apiKeyHelper?: unknown } | null;
+    if (hasKey(settings?.env) || hasProvider(settings?.env) || hasValue(settings?.apiKeyHelper)) return true;
+  } catch {
+    // 配置缺失或无效时继续检查 OAuth 凭据。
+  }
+  return !!await claudeToken().catch(() => undefined);
+}
 
 /** Claude：通过 Claude Agent SDK（内置 Claude Code 运行时）驱动，复用本机 ~/.claude 登录状态 */
 export class ClaudeAdapter implements AgentAdapter {
@@ -11,12 +33,14 @@ export class ClaudeAdapter implements AgentAdapter {
 
   async health(): Promise<AgentHealth> {
     const configDir = join(homedir(), '.claude');
-    const loggedIn = existsSync(configDir) || !!process.env.ANTHROPIC_API_KEY;
+    const loggedIn = process.platform === 'win32'
+      ? await hasWindowsLogin()
+      : existsSync(configDir) || !!process.env.ANTHROPIC_API_KEY;
     return {
       id: this.id,
       installed: true, // SDK 自带运行时
       loggedIn,
-      detail: loggedIn ? '使用本机 Claude 登录' : '未找到 ~/.claude，请先在终端运行 claude 登录',
+      ...(loggedIn ? { detail: '使用本机 Claude 登录' } : { label: '未登录', detail: CLAUDE_LOGIN_ERROR }),
     };
   }
 
@@ -55,8 +79,12 @@ export class ClaudeAdapter implements AgentAdapter {
       },
     });
 
-    for await (const msg of q) {
-      yield* translate(msg);
+    try {
+      for await (const msg of q) {
+        yield* translate(msg);
+      }
+    } finally {
+      q.close();
     }
   }
 }
@@ -76,6 +104,7 @@ function* translate(msg: SDKMessage): Generator<AgentEvent> {
       if (msg.subtype === 'init') yield { kind: 'session', sessionId: msg.session_id };
       return;
     case 'assistant':
+      if (msg.error === 'authentication_failed') throw new Error(CLAUDE_LOGIN_ERROR);
       for (const block of msg.message.content) {
         if (block.type === 'text' && block.text.trim()) yield { kind: 'text', text: block.text };
         else if (block.type === 'tool_use') {

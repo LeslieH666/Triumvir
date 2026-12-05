@@ -13,7 +13,9 @@
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
     "postinstall": "node node_modules/electron/install.js",
     "package": "electron-vite build && electron-builder --mac dir",
-    "dist": "bash scripts/install-mac.sh"
+    "dist": "bash scripts/install-mac.sh",
+    "test:win": "bash scripts/test-win.sh",
+    "dist:win": "electron-vite build && electron-builder --win"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.3.337",
@@ -63,6 +65,16 @@
       ],
       "identity": null,
       "darkModeSupport": true
+    },
+    "win": {
+      "icon": "build/icon.png",
+      "artifactName": "${productName}-Setup-${version}-${arch}.${ext}",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        }
+      ]
     }
   }
 }

@@ -17,7 +17,7 @@ import { AGENT_LABELS, type AgentId, type NodeRunState, type RunEvent, type RunK
 import { AgentAvatar } from './components/AgentAvatar';
 import { AgentPanel } from './components/AgentPanel';
 import { ChatView, type ChatNodeInfo } from './components/ChatView';
-import { baseName } from './components/Composer';
+import { baseName } from './platform';
 import { ContextPanel } from './components/ContextPanel';
 import { RolePanel } from './components/RolePanel';
 import { FlowNode, type FlowNodeData } from './components/FlowNode';

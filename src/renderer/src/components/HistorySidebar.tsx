@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { Button, Icon, IconButton, StatusDot, runTone } from '../ui';
-import { baseName } from './Composer';
+import { baseName } from '../platform';
 import { AGENT_LABELS, type RunStatus, type RunSummary } from '@shared/types';
 
 interface Props {

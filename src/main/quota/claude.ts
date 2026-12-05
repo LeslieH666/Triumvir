@@ -6,7 +6,7 @@ import { promisify } from 'node:util';
 import type { AgentQuota, QuotaWindow } from '@shared/types';
 
 const execFileP = promisify(execFile);
-const LOGIN_ERROR = '未登录或已过期，请终端运行 claude 登录';
+export const CLAUDE_LOGIN_ERROR = '未登录或已过期，请在终端运行 claude auth login';
 
 interface ClaudeWindow {
   utilization?: number;
@@ -37,7 +37,7 @@ function accessToken(json: string): string | undefined {
   return typeof token === 'string' && token.trim() ? token : undefined;
 }
 
-async function claudeToken(signal: AbortSignal): Promise<string | undefined> {
+export async function claudeToken(signal = AbortSignal.timeout(5000)): Promise<string | undefined> {
   if (process.platform === 'darwin') {
     try {
       const { stdout } = await execFileP('/usr/bin/security', [
@@ -51,7 +51,8 @@ async function claudeToken(signal: AbortSignal): Promise<string | undefined> {
   }
   signal.throwIfAborted();
   try {
-    return accessToken(await readFile(join(homedir(), '.claude', '.credentials.json'), { encoding: 'utf8', signal }));
+    const configDir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude');
+    return accessToken(await readFile(join(configDir, '.credentials.json'), { encoding: 'utf8', signal }));
   } catch {
     signal.throwIfAborted();
     return undefined;
@@ -62,14 +63,14 @@ export async function fetchClaudeQuota(signal: AbortSignal): Promise<AgentQuota>
   const error = (message: string): AgentQuota => ({ agent: 'claude', ok: false, error: message, fetchedAt: Date.now() });
   try {
     const token = await claudeToken(signal);
-    if (!token) return error(LOGIN_ERROR);
+    if (!token) return error(CLAUDE_LOGIN_ERROR);
     const response = await fetch('https://api.anthropic.com/api/oauth/usage', {
       headers: { Authorization: `Bearer ${token}`, 'anthropic-beta': 'oauth-2025-04-20' },
       signal,
     });
     if (!response.ok) {
       await response.body?.cancel().catch(() => {});
-      if (response.status === 401) return error(LOGIN_ERROR);
+      if (response.status === 401) return error(CLAUDE_LOGIN_ERROR);
       if (response.status === 429) return error('查询过于频繁，请稍后点击刷新');
       return error('查询失败，请检查网络后刷新');
     }

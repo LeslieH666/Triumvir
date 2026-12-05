@@ -1,7 +1,9 @@
 import { execFile } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { mkdtemp, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import type { AgentEvent, AgentHealth, TaskSpec } from '@shared/types';
 import { collaborationPreamble, type AgentAdapter, type RunContext } from './types';
@@ -9,16 +11,29 @@ import { collaborationPreamble, type AgentAdapter, type RunContext } from './typ
 const execFileP = promisify(execFile);
 const AG_HOME = join(homedir(), '.gemini', 'antigravity');
 const DAEMON_DIR = join(AG_HOME, 'daemon');
-const AGENTAPI = join(AG_HOME, 'bin', 'agentapi');
-const APP = '/Applications/Antigravity.app';
+const IS_WINDOWS = process.platform === 'win32';
+const WIN_APP_DIRS = [
+  join(process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'Programs'),
+  process.env.ProgramFiles,
+  process.env['ProgramFiles(x86)'],
+].flatMap((root) => root ? [join(root, 'antigravity')] : []);
+const APPS = IS_WINDOWS ? WIN_APP_DIRS.map((dir) => join(dir, 'Antigravity.exe')) : ['/Applications/Antigravity.app'];
 const POLL_MS = 3000;
 const TIMEOUT_MS = 30 * 60 * 1000;
+const DISCOVERY_TTL_MS = 4000;
+const PROMPT_ARG_LIMIT = 24000;
+const DISCOVERY_TIMEOUT = 'Antigravity 语言服务探测超时，请稍后重试';
+const OFFLINE = '未检测到正在运行的 Antigravity，请先打开 Antigravity 后重试';
 
-interface Endpoint {
+export interface Endpoint {
   address: string; // host:port，无 scheme
   csrfToken: string;
   file: string;
 }
+
+type Discovery = Endpoint | { error: string };
+let cachedEndpoint: { endpoint: Endpoint; expiresAt: number } | undefined;
+let pendingDiscovery: Promise<Discovery> | undefined;
 
 /**
  * Antigravity：调用其本地语言服务暴露的 ConversationService（Connect HTTP+JSON）。
@@ -40,26 +55,51 @@ export class AntigravityAdapter implements AgentAdapter {
   readonly id = 'antigravity' as const;
 
   async health(): Promise<AgentHealth> {
-    if (!existsSync(APP)) {
-      return { id: this.id, installed: false, loggedIn: false, label: '未安装', detail: `未找到 ${APP}` };
+    try {
+      const ep = await discover();
+      if (!('error' in ep)) {
+        return { id: this.id, installed: true, loggedIn: true, detail: `语言服务 ${ep.address}（${ep.file}）` };
+      }
+      const installed = APPS.some((path) => existsSync(path));
+      if (ep.error === OFFLINE && !installed) {
+        return { id: this.id, installed, loggedIn: false, label: '未安装', detail: '请先安装 Antigravity' };
+      }
+      return { id: this.id, installed, loggedIn: false, label: ep.error === DISCOVERY_TIMEOUT ? '探测超时' : '未运行', detail: ep.error };
+    } catch {
+      return { id: this.id, installed: APPS.some((path) => existsSync(path)), loggedIn: false, label: '未运行', detail: OFFLINE };
     }
-    const ep = discover();
-    if ('error' in ep) {
-      return { id: this.id, installed: true, loggedIn: false, label: '未运行', detail: ep.error };
-    }
-    return { id: this.id, installed: true, loggedIn: true, detail: `语言服务 ${ep.address}（${ep.file}）` };
   }
 
   async *run(task: TaskSpec, ctx: RunContext): AsyncIterable<AgentEvent> {
-    const ep = discover();
+    const ep = await discover(ctx.signal);
     if ('error' in ep) throw new Error(ep.error);
 
     // Antigravity 外部创建的对话不属于任何项目：文件需要用绝对路径写入工作目录（已验证可行）
     const prompt =
       collaborationPreamble(this.id, task.readOnly) +
-      `工作目录：${task.cwd}\n所有文件都用绝对路径读写在该目录下（例如 ${task.cwd}/web/index.html），不要写到其他位置。\n\n` +
+      `工作目录：${task.cwd}\n所有文件都用绝对路径读写在该目录下（例如 ${join(task.cwd, 'web', 'index.html')}），不要写到其他位置。\n\n` +
       task.prompt;
 
+    // 默认模型走 JSON RPC；只有 agentapi 的 argv 受命令行长度限制。
+    const needsFile = (task.resumeSessionId || task.model) &&
+      (prompt.length > PROMPT_ARG_LIMIT || (IS_WINDOWS && JSON.stringify(prompt).length > PROMPT_ARG_LIMIT));
+    if (!needsFile) {
+      yield* this.runConversation(task, ctx, ep, prompt);
+      return;
+    }
+
+    const dir = await mkdtemp(resolve(task.cwd, '.triumvir-prompt-'));
+    const file = join(dir, 'prompt.md');
+    try {
+      await writeFile(file, prompt, { flag: 'wx', mode: 0o600, signal: ctx.signal });
+      yield* this.runConversation(task, ctx, ep, `请先用文件读取工具完整读取任务文件 ${file}（必要时分段读到末尾），然后按照文件里的指令执行。`);
+    } finally {
+      await unlink(file).catch(() => {});
+      await rmdir(dir).catch(() => {});
+    }
+  }
+
+  private async *runConversation(task: TaskSpec, ctx: RunContext, ep: Endpoint, prompt: string): AsyncIterable<AgentEvent> {
     let conversationId = task.resumeSessionId;
     if (conversationId) {
       // ConversationService 没有发送消息的方法；追问走 agentapi send-message，并注入连接信息
@@ -90,9 +130,9 @@ export class AntigravityAdapter implements AgentAdapter {
     let answeredStep = -1;
     let notifiedStep = -1;
     while (Date.now() - started < TIMEOUT_MS) {
-      await sleep(POLL_MS, ctx.signal);
+      await sleep(POLL_MS, undefined, { signal: ctx.signal });
       // 读取新完成的步骤：回复作为文本、其余步骤作为工具调用展示
-      const steps = await stepsOf(conversationId);
+      const steps = await stepsOf(ep, conversationId, ctx.signal);
       for (; seenSteps < steps.length; seenSteps++) {
         const st = steps[seenSteps];
         if (st.status !== 'CORTEX_STEP_STATUS_DONE') break;
@@ -121,7 +161,7 @@ export class AntigravityAdapter implements AgentAdapter {
             file_path: perm.resource?.target ?? perm.actionDescription ?? tool,
           });
           // 语言服务版本的请求字段是 cascadeId（远程代理版本是 conversationId，多余字段会被忽略）
-          await languageServerCall('HandleCascadeUserInteraction', {
+          await callLanguageServer(ep, 'HandleCascadeUserInteraction', {
             cascadeId: conversationId,
             conversationId,
             interaction: {
@@ -129,7 +169,7 @@ export class AntigravityAdapter implements AgentAdapter {
               stepIndex: info.stepIndex ?? waiting,
               permission: { allow, scope: 'PERMISSION_SCOPE_ONCE' },
             },
-          });
+          }, ctx.signal);
           yield { kind: 'status', text: allow ? '已批准，Gemini 继续执行' : '已拒绝该操作' };
           continue;
         } else if (waiting !== notifiedStep) {
@@ -151,7 +191,7 @@ export class AntigravityAdapter implements AgentAdapter {
         // 见过运行态后回到空闲 = 完成；若一直没捕捉到运行态（任务极快），连续空闲 2 次也视为完成
         if (sawRunning || idlePolls >= 2) {
           // 再读一次，避免漏掉最后一步
-          for (const st of (await stepsOf(conversationId)).slice(seenSteps)) {
+          for (const st of (await stepsOf(ep, conversationId, ctx.signal)).slice(seenSteps)) {
             const reply = (st.plannerResponse?.modifiedResponse || st.plannerResponse?.response || '').trim();
             if (st.type === 'CORTEX_STEP_TYPE_PLANNER_RESPONSE' && reply) {
               lastReply = reply;
@@ -192,10 +232,12 @@ interface Step {
 }
 
 /** 对话的步骤（即完整记录）：LanguageServerService/GetCascadeTrajectorySteps */
-async function stepsOf(conversationId: string): Promise<Step[]> {
+async function stepsOf(ep: Endpoint, conversationId: string, signal: AbortSignal): Promise<Step[]> {
   try {
-    return (await languageServerCall<{ steps?: Step[] }>('GetCascadeTrajectorySteps', { cascadeId: conversationId })).steps ?? [];
+    return (await callLanguageServer<{ steps?: Step[] }>(ep, 'GetCascadeTrajectorySteps', { cascadeId: conversationId },
+      AbortSignal.any([signal, AbortSignal.timeout(10000)]))).steps ?? [];
   } catch {
+    signal.throwIfAborted();
     return [];
   }
 }
@@ -219,37 +261,85 @@ const STATE_LABEL: Record<string, string> = {
   RUN_STATE_CANCELLING: '取消中',
 };
 
-/** 读取最新的 daemon/hub_<port>.json，解析出语言服务地址与 CSRF token */
-export function discover(): Endpoint | { error: string } {
-  const files = existsSync(DAEMON_DIR)
-    ? readdirSync(DAEMON_DIR)
-        .filter((f) => /^hub_\d+\.json$/.test(f))
-        .map((f) => join(DAEMON_DIR, f))
-        .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)
-    : [];
-  if (!files.length) return { error: '未检测到正在运行的 Antigravity，请先打开 Antigravity.app 后重试' };
+/** 共享扫描，调用方的取消只中断自己的等待。 */
+export async function discover(signal?: AbortSignal): Promise<Discovery> {
+  signal?.throwIfAborted();
+  if (cachedEndpoint && Date.now() < cachedEndpoint.expiresAt) return cachedEndpoint.endpoint;
+  const pending = pendingDiscovery ??= scanEndpoints().then((result) => {
+    if (!('error' in result)) cachedEndpoint = { endpoint: result, expiresAt: Date.now() + DISCOVERY_TTL_MS };
+    return result;
+  }).finally(() => { pendingDiscovery = undefined; });
+  if (!signal) return pending;
 
-  const file = files[0];
-  let raw: unknown;
+  let cancel!: () => void;
+  const aborted = new Promise<never>((_, reject) => {
+    cancel = () => reject(signal.reason);
+    signal.addEventListener('abort', cancel, { once: true });
+  });
   try {
-    raw = JSON.parse(readFileSync(file, 'utf8'));
-  } catch (err) {
-    return { error: `无法解析 ${file}：${String(err)}` };
+    return await Promise.race([pending, aborted]);
+  } finally {
+    signal.removeEventListener('abort', cancel);
   }
+}
+
+/** 优先使用最近更新且能通过语言服务验证的 daemon 文件。 */
+async function scanEndpoints(): Promise<Discovery> {
+  const deadline = AbortSignal.timeout(10000);
+  const files: { file: string; mtime: number }[] = [];
+  try {
+    for (const name of readdirSync(DAEMON_DIR)) {
+      const match = /^hub_(\d+)\.json$/.exec(name);
+      if (!match) continue;
+      const file = join(DAEMON_DIR, name);
+      try {
+        files.push({ file, mtime: statSync(file).mtimeMs });
+      } catch {
+        // 语言服务可能刚删除自己的发现文件。
+      }
+    }
+  } catch {
+    // 语言服务尚未创建 daemon 目录。
+  }
+  files.sort((a, b) => b.mtime - a.mtime);
+  let timedOut = false;
+  for (const { file } of files) {
+    if (deadline.aborted) break;
+    const probe = AbortSignal.any([deadline, AbortSignal.timeout(1500)]);
+    try {
+      const ep = readEndpoint(file);
+      if (!ep) continue;
+      await callLanguageServer(ep, 'GetCascadeModelConfigData', {}, probe);
+      return ep;
+    } catch {
+      timedOut ||= probe.aborted;
+      // 忽略旧文件、损坏文件或已失效的地址与 token。
+    }
+  }
+  return { error: timedOut || deadline.aborted ? DISCOVERY_TIMEOUT : OFFLINE };
+}
+
+function readEndpoint(file: string): Endpoint | undefined {
+  const raw: unknown = JSON.parse(readFileSync(file, 'utf8'));
   const flat = flatten(raw);
   const pick = (re: RegExp): string | undefined => {
     const k = Object.keys(flat).find((key) => re.test(key));
     return k === undefined ? undefined : String(flat[k]);
   };
   const csrfToken = pick(/csrf/i);
+  const pid = Number(pick(/(^|\.)pid$/i));
+  if (Number.isInteger(pid) && pid > 0) {
+    try {
+      process.kill(pid, 0);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ESRCH') return;
+      // EPERM 等情况无法通过信号判断，继续用 HTTP 探测。
+    }
+  }
   const addr = pick(/(^|\.)(ls_?address|address)$/i);
   const port = pick(/(^|\.)(http_?port|port)$/i) ?? file.match(/hub_(\d+)\.json$/)?.[1];
   const address = addr ? addr.replace(/^https?:\/\//, '') : port ? `127.0.0.1:${port}` : undefined;
-  if (!address || !csrfToken) {
-    return {
-      error: `Antigravity 发现文件格式未识别（${file}，字段：${Object.keys(flat).join(', ')}）。请把这条信息反馈给开发者。`,
-    };
-  }
+  if (!address || !csrfToken) return;
   return { address, csrfToken, file };
 }
 
@@ -300,10 +390,31 @@ async function call<T>(ep: Endpoint, method: string, body: unknown, signal: Abor
 export async function languageServerCall<T>(
   method: string,
   body: unknown = {},
-  signal = AbortSignal.timeout(10000),
+  signal?: AbortSignal,
+  endpoint?: Endpoint,
 ): Promise<T> {
-  const ep = discover();
+  signal?.throwIfAborted();
+  const ep = endpoint ?? await discover(signal);
   if ('error' in ep) throw new Error(ep.error);
+  // 这里只重试查询。对话创建、发送和审批均通过固定端点执行一次。
+  const requestSignal = signal ?? AbortSignal.timeout(10000);
+  try {
+    return await callLanguageServer(ep, method, body, requestSignal);
+  } catch {
+    requestSignal.throwIfAborted();
+    if (cachedEndpoint?.endpoint === ep) cachedEndpoint = undefined;
+    const refreshed = await discover(requestSignal);
+    if ('error' in refreshed) throw new Error(refreshed.error);
+    try {
+      return await callLanguageServer(refreshed, method, body, requestSignal);
+    } catch (err) {
+      if (!requestSignal.aborted && cachedEndpoint?.endpoint === refreshed) cachedEndpoint = undefined;
+      throw err;
+    }
+  }
+}
+
+async function callLanguageServer<T>(ep: Endpoint, method: string, body: unknown, signal: AbortSignal): Promise<T> {
   const res = await fetch(`http://${ep.address}/exa.language_server_pb.LanguageServerService/${method}`, {
     method: 'POST',
     headers: {
@@ -320,10 +431,28 @@ export async function languageServerCall<T>(
   return JSON.parse(text) as T;
 }
 
+function agentapiExecutable(): string {
+  const bin = join(AG_HOME, 'bin');
+  if (!IS_WINDOWS) return join(bin, 'agentapi');
+  try {
+    // 提取批处理的 EXE 路径，保持 execFile 直接传递 argv。
+    const bat = readFileSync(join(bin, 'agentapi.bat'), 'utf8').replace(/^\uFEFF/, '');
+    const match = /^[ \t]*@?(?:call[ \t]+)?(?:"([^"\r\n]*language_server\.exe)"|([^\s"]*language_server\.exe))[ \t]+agentapi\b/im.exec(bat);
+    const path = (match?.[1] ?? match?.[2])?.replace(/%~dp0/gi, bin + '\\')
+      .replace(/%([a-z_][\w()]*)%/gi, (variable, name: string) => process.env[name] ?? variable);
+    if (path && isAbsolute(path) && existsSync(path)) return path;
+  } catch {
+    // 未生成批处理时尝试安装目录。
+  }
+  const candidates = WIN_APP_DIRS.map((dir) => join(dir, 'resources', 'bin', 'language_server.exe'));
+  return candidates.find((path) => existsSync(path)) ?? candidates[0];
+}
+
 async function agentapi(args: string[], ep: Endpoint, signal: AbortSignal): Promise<string> {
   try {
-    const { stdout } = await execFileP(AGENTAPI, args, {
+    const { stdout } = await execFileP(agentapiExecutable(), IS_WINDOWS ? ['agentapi', ...args] : args, {
       signal,
+      windowsHide: true,
       maxBuffer: 10 * 1024 * 1024,
       env: { ...process.env, ANTIGRAVITY_LS_ADDRESS: ep.address, ANTIGRAVITY_CSRF_TOKEN: ep.csrfToken },
     });
@@ -334,11 +463,4 @@ async function agentapi(args: string[], ep: Endpoint, signal: AbortSignal): Prom
     const detail = (e.stdout || e.stderr || '').trim();
     throw new Error(`agentapi ${args[0]} 失败：${detail.slice(0, 500) || e.message}`);
   }
-}
-
-function sleep(ms: number, signal: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const t = setTimeout(resolve, ms);
-    signal.addEventListener('abort', () => (clearTimeout(t), reject(new Error('已取消'))), { once: true });
-  });
 }

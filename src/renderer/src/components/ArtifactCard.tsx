@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import type { ArtifactReport, FileChange } from '@shared/types';
 import { Button, Icon, IconButton, Pill } from '../ui';
+import { baseName } from '../platform';
 
 const STATUS: Record<FileChange['status'], { label: string; tone: 'ok' | 'accent' | 'danger' }> = {
   added: { label: '新增', tone: 'ok' },
@@ -87,10 +88,10 @@ export function ArtifactCard({
           {packages.map((p, i) => (
             <div key={i} className="artifact-file">
               <Icon name="box" size={14} className="artifact-icon" />
-              <span className="artifact-file-name">{p.label ?? p.path.split('/').pop()}</span>
+              <span className="artifact-file-name">{p.label ?? baseName(p.path)}</span>
               <span className="artifact-file-path">{p.path}</span>
               <Button size="sm" variant="ghost" icon="folder" onClick={() => act(window.hub.revealPath(workspace, p.path))}>
-                在访达中显示
+                在文件夹中显示
               </Button>
             </div>
           ))}

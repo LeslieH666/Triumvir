@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { ContextEntry } from '@shared/types';
 
 /**
@@ -67,7 +67,7 @@ export class ContextHub extends EventEmitter {
     const key = /^[\w-]+$/.test(id) ? id : GLOBAL_SCOPE;
     let store = this.stores.get(key);
     if (!store) {
-      store = new ContextStore(key === GLOBAL_SCOPE ? this.globalFile : `${this.dir}/${key}.json`);
+      store = new ContextStore(key === GLOBAL_SCOPE ? this.globalFile : join(this.dir, `${key}.json`));
       store.on('change', (list: ContextEntry[]) => this.emit('change', key, list));
       this.stores.set(key, store);
     }
@@ -75,8 +75,8 @@ export class ContextHub extends EventEmitter {
   }
 
   drop(id: string): void {
-    if (id === GLOBAL_SCOPE) return;
+    if (id === GLOBAL_SCOPE || !/^[\w-]+$/.test(id)) return;
     this.stores.delete(id);
-    rmSync(`${this.dir}/${id}.json`, { force: true });
+    rmSync(join(this.dir, `${id}.json`), { force: true });
   }
 }

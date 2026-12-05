@@ -595,11 +595,13 @@ const readOnlyScope = (runId: string, nodeId: string): string => `${runId}-ro-${
 /** 自动审批模式下仍需询问的高风险命令 */
 const RISKY_COMMAND =
   /(\brm\s+-[a-z]*[rf]|\bsudo\b|\bgit\s+(push|reset\s+--hard|clean\s+-[a-z]*f|checkout\s+--\s)|\bchmod\s+-R|\bchown\b|\bmkfs|\bdd\s+if=|(curl|wget)[^|;&]*\|\s*(ba|z)?sh\b|\bnpm\s+publish|\bshutdown\b|\breboot\b|\bkillall\b|\blaunchctl\b|>\s*\/(etc|usr|bin|System)\/)/i;
+const RISKY_WINDOWS_COMMAND =
+  /\b(?:Remove-Item|Clear-Content|Format-Volume|Clear-Disk|Stop-Computer|Restart-Computer|taskkill|diskpart)(?:\.exe)?\b|(?:^|[\s;&|])(?:del|erase|rd|rmdir)\s/i;
 
 /** 是否为高风险操作：危险命令，或写入工作区以外的路径 */
 export function isRisky(tool: string, input: Record<string, unknown>, workspace: string): boolean {
   const command = typeof input.command === 'string' ? input.command : /command|terminal|shell|run/i.test(tool) ? String(input.file_path ?? '') : '';
-  if (command && RISKY_COMMAND.test(command)) return true;
+  if (command && (RISKY_COMMAND.test(command) || (process.platform === 'win32' && RISKY_WINDOWS_COMMAND.test(command)))) return true;
   const path = typeof input.file_path === 'string' && !command ? input.file_path : typeof input.notebook_path === 'string' ? input.notebook_path : '';
   if (path && isAbsolute(path)) {
     const rel = relative(resolve(workspace), resolve(path));

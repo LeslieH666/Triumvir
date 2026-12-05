@@ -1,6 +1,12 @@
 import type { AgentHealth, AgentId, AgentModels, ContextEntry, ModelChoice, ModelSettings, PermissionMode, QuotaMap, RoleAssignment, RoleScores, RoleSettings, RunDetail, RunEvent, RunSummary, ThemeMode, Workflow } from '../shared/types';
 
+/** 与 NodeJS.Platform 相同的取值；renderer 的 tsconfig 不含 node 类型，故在此展开 */
+export type HubPlatform =
+  | 'aix' | 'android' | 'darwin' | 'freebsd' | 'haiku' | 'linux' | 'openbsd' | 'sunos' | 'win32' | 'cygwin' | 'netbsd';
+
 export interface HubApi {
+  /** 当前操作系统（process.platform），同步只读 */
+  readonly platform: HubPlatform;
   agentsHealth(): Promise<AgentHealth[]>;
   /** 各 Agent 的头像（本机应用图标的 data URL） */
   agentIcons(): Promise<Partial<Record<AgentId, string>>>;

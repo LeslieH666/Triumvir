@@ -1,5 +1,5 @@
 import type { AgentQuota, QuotaGroup } from '@shared/types';
-import { languageServerCall } from '../agents/antigravity';
+import { discover, languageServerCall } from '../agents/antigravity';
 import { geminiModels } from '../agents/models';
 
 interface AntigravityQuotaResponse {
@@ -48,9 +48,11 @@ export function parseAntigravityQuota(
 
 export async function fetchAntigravityQuota(model: string | undefined, signal: AbortSignal): Promise<AgentQuota> {
   try {
+    const endpoint = await discover(signal);
+    if ('error' in endpoint) throw new Error(endpoint.error);
     const [response, models] = await Promise.all([
-      languageServerCall<AntigravityQuotaResponse>('RetrieveUserQuotaSummary', {}, signal),
-      model ? geminiModels(signal) : [],
+      languageServerCall<AntigravityQuotaResponse>('RetrieveUserQuotaSummary', {}, signal, endpoint),
+      model ? geminiModels(signal, endpoint) : [],
     ]);
     const selected = models.find((option) => option.value === model || option.efforts?.some((e) => e.modelId === model));
     return parseAntigravityQuota(response, selected?.label ?? model, Date.now());

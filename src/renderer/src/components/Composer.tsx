@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Chip, Menu, MenuItem, MenuLabel, MenuSeparator, RoundButton } from '../ui';
 import { PermissionPicker } from './PermissionPicker';
+import { baseName } from '../platform';
 
 export interface ComposerTarget {
   id: string;
@@ -25,8 +26,6 @@ interface Props {
   onStop?(): void;
   autoFocus?: boolean;
 }
-
-export const baseName = (p: string): string => p.replace(/\/+$/, '').split('/').pop() || p;
 
 /** 主流 Agent 应用式输入框：上方是运行位置与项目，下方是工具栏与圆形发送按钮 */
 export function Composer(props: Props): React.JSX.Element {
