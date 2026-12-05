@@ -29,10 +29,13 @@ export class ClaudeAdapter implements AgentAdapter {
       options: {
         cwd: task.cwd,
         resume: task.resumeSessionId,
+        // acceptEdits 只自动放行文件编辑；MCP 工具需单独放行，否则无界面运行时会被直接拒绝
         permissionMode: 'acceptEdits',
+        allowedTools: ['mcp__hub'],
         abortController,
         settingSources: ['user', 'project'],
-        mcpServers: { hub: { type: 'http', url: ctx.mcpUrl } },
+        // alwaysLoad：hub 工具直接出现在工具列表中，省去一次 ToolSearch
+        mcpServers: { hub: { type: 'http', url: ctx.mcpUrl, alwaysLoad: true } },
       },
     });
 
