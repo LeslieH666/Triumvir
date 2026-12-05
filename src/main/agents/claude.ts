@@ -24,18 +24,31 @@ export class ClaudeAdapter implements AgentAdapter {
     const abortController = new AbortController();
     ctx.signal.addEventListener('abort', () => abortController.abort(), { once: true });
 
+    const extra = ctx.claude ?? {};
     const q = query({
-      prompt: collaborationPreamble(this.id) + task.prompt,
+      prompt: (extra.skipPreamble ? '' : collaborationPreamble(this.id)) + task.prompt,
       options: {
         cwd: task.cwd,
         resume: task.resumeSessionId,
-        // acceptEdits 只自动放行文件编辑；MCP 工具需单独放行，否则无界面运行时会被直接拒绝
+        model: task.model,
+        // acceptEdits 自动放行文件编辑；共享上下文、团队工具和只读工具直接放行；
+        // 其余（如运行命令）通过 canUseTool 交给界面上的用户批准
         permissionMode: 'acceptEdits',
-        allowedTools: ['mcp__hub'],
+        allowedTools: ['mcp__hub', 'mcp__team', 'Read', 'Glob', 'Grep'],
+        canUseTool: async (toolName, input) => {
+          const ok = ctx.requestPermission ? await ctx.requestPermission(toolName, input) : false;
+          return ok
+            ? { behavior: 'allow', updatedInput: input }
+            : { behavior: 'deny', message: ctx.requestPermission ? '用户拒绝了这次操作' : '无界面运行，未获批准' };
+        },
         abortController,
         settingSources: ['user', 'project'],
+        systemPrompt: { type: 'preset', preset: 'claude_code', append: extra.systemPromptAppend },
         // alwaysLoad：hub 工具直接出现在工具列表中，省去一次 ToolSearch
-        mcpServers: { hub: { type: 'http', url: ctx.mcpUrl, alwaysLoad: true } },
+        mcpServers: {
+          hub: { type: 'http', url: ctx.mcpUrl, alwaysLoad: true },
+          ...extra.mcpServers,
+        },
       },
     });
 

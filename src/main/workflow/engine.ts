@@ -1,8 +1,11 @@
 import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
-import type { AgentId, NodeRunState, RunEvent, RunEventBody, Workflow, WorkflowNode } from '@shared/types';
+import type { AgentId, NodeRunState, RunEvent, RunEventBody, TaskSpec, Workflow, WorkflowNode } from '@shared/types';
 import { adapters } from '../agents/registry';
+import type { RunContext } from '../agents/types';
 import type { ContextStore } from '../context/store';
+import type { ChatInfo } from '../runs/store';
+import { createTeamServer, leadSystemPrompt, subtaskPrompt, type SubtaskResult, type SubtaskSpec } from './lead';
 
 interface ActiveRun {
   id: string;
@@ -19,14 +22,172 @@ interface ActiveRun {
  */
 export class WorkflowEngine extends EventEmitter {
   private runs = new Map<string, ActiveRun>();
-  /** 对话模式中的追问：runId -> 中止控制器 */
+  /** 对话模式中的追问 / 对话任务的一轮：runId -> 中止控制器 */
   private followUps = new Map<string, AbortController>();
+  /** 等待用户决定的权限请求：requestId -> 回调 */
+  private permissions = new Map<string, (allow: boolean) => void>();
 
   constructor(
     private readonly store: ContextStore,
     private readonly getMcpUrl: () => string,
+    /** 读取对话任务的最新状态（由运行记录提供，App 重启后仍可续接） */
+    private readonly chatLookup: (runId: string) => ChatInfo | null,
+    /** 用户为各 Agent 选择的模型 */
+    private readonly getModel: (agent: AgentId) => string | undefined = () => undefined,
   ) {
     super();
+  }
+
+  // ---------- 对话任务：Claude 总负责人 ----------
+
+  /** 新建对话任务：用户的第一条消息发给总负责人 Claude */
+  startChat(workspace: string, text: string): string {
+    const runId = randomUUID();
+    const oneLine = text.trim().replace(/\s+/g, ' ');
+    const title = oneLine.length > 40 ? oneLine.slice(0, 40) + '…' : oneLine;
+    const workflow: Workflow = {
+      id: 'chat',
+      name: '对话任务',
+      workspace,
+      nodes: [{ id: 'lead', type: 'agent', position: { x: 0, y: 0 }, data: { title: '总负责人', agent: 'claude' } }],
+      edges: [],
+    };
+    this.emitEvent(runId, { type: 'run-started', title, workflow, kind: 'chat' });
+    this.emitEvent(runId, { type: 'node-started', nodeId: 'lead', title: '总负责人', nodeType: 'agent', agent: 'claude' });
+    void this.chatTurn(runId, text);
+    return runId;
+  }
+
+  /** 在对话任务中继续发消息（续接总负责人的会话） */
+  chatSend(runId: string, text: string): void {
+    if (this.isBusy(runId)) throw new Error('Claude 还在处理上一条消息，请稍候');
+    if (!this.chatLookup(runId)) throw new Error('找不到该对话任务');
+    void this.chatTurn(runId, text);
+  }
+
+  private async chatTurn(runId: string, text: string): Promise<void> {
+    const info = this.chatLookup(runId);
+    if (!info) return;
+    const abort = new AbortController();
+    this.followUps.set(runId, abort);
+    this.emitEvent(runId, { type: 'user-message', nodeId: 'lead', text });
+    this.emitEvent(runId, { type: 'node-state', nodeId: 'lead', state: 'running' });
+
+    let seq = Object.keys(info.tasks).length;
+    const team = createTeamServer({
+      delegate: (tasks) =>
+        Promise.all(tasks.map((t) => this.runSubtask(runId, `task-${++seq}`, t, info.workspace, abort.signal))),
+      continueTask: async (taskId, message) => {
+        const task = this.chatLookup(runId)?.tasks[taskId];
+        if (!task?.agent) {
+          return { taskId, agent: 'claude', title: taskId, ok: false, output: `找不到任务 ${taskId}` } as SubtaskResult;
+        }
+        return this.runSubtask(
+          runId,
+          taskId,
+          { agent: task.agent, title: task.title, instructions: message },
+          info.workspace,
+          abort.signal,
+          task.sessionId,
+        );
+      },
+    });
+
+    try {
+      await this.streamAgent(
+        runId,
+        'lead',
+        'claude',
+        { prompt: text, cwd: info.workspace, resumeSessionId: info.leadSessionId },
+        abort.signal,
+        { claude: { systemPromptAppend: leadSystemPrompt(info.workspace), mcpServers: { team }, skipPreamble: true } },
+      );
+      this.emitEvent(runId, { type: 'node-state', nodeId: 'lead', state: 'done' });
+      this.emitEvent(runId, { type: 'run-finished', ok: true });
+    } catch (err) {
+      const msg = abort.signal.aborted ? '已取消' : err instanceof Error ? err.message : String(err);
+      this.emitEvent(runId, { type: 'node-event', nodeId: 'lead', event: { kind: 'error', text: msg } });
+      this.emitEvent(runId, { type: 'node-state', nodeId: 'lead', state: 'failed' });
+      this.emitEvent(runId, { type: 'run-finished', ok: false, error: msg });
+    } finally {
+      this.followUps.delete(runId);
+    }
+  }
+
+  /** 执行一个由总负责人分派（或返工）的成员任务；失败不抛错，而是把原因交回给总负责人 */
+  private async runSubtask(
+    runId: string,
+    taskId: string,
+    spec: SubtaskSpec,
+    workspace: string,
+    signal: AbortSignal,
+    resumeSessionId?: string,
+  ): Promise<SubtaskResult> {
+    this.emitEvent(runId, {
+      type: 'node-started',
+      nodeId: taskId,
+      title: spec.title,
+      nodeType: 'agent',
+      agent: spec.agent,
+      prompt: spec.instructions,
+    });
+    this.emitEvent(runId, { type: 'node-state', nodeId: taskId, state: 'running' });
+    try {
+      // 各适配器会自行附加协作说明；返工时只发修改要求
+      const prompt = resumeSessionId ? spec.instructions : subtaskPrompt(spec, workspace);
+      const output = await this.streamAgent(runId, taskId, spec.agent, { prompt, cwd: workspace, resumeSessionId }, signal);
+      this.emitEvent(runId, { type: 'node-state', nodeId: taskId, state: 'done' });
+      return { taskId, agent: spec.agent, title: spec.title, ok: true, output };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.emitEvent(runId, { type: 'node-event', nodeId: taskId, event: { kind: 'error', text: msg } });
+      this.emitEvent(runId, { type: 'node-state', nodeId: taskId, state: 'failed' });
+      return { taskId, agent: spec.agent, title: spec.title, ok: false, output: `失败：${msg}` };
+    }
+  }
+
+  // ---------- 权限请求 ----------
+
+  respondPermission(requestId: string, allow: boolean): void {
+    this.permissions.get(requestId)?.(allow);
+  }
+
+  private permissionHandler(runId: string, nodeId: string, signal: AbortSignal): RunContext['requestPermission'] {
+    return (tool, input) =>
+      new Promise<boolean>((resolve) => {
+        const requestId = randomUUID();
+        const settle = (allow: boolean): void => {
+          if (!this.permissions.delete(requestId)) return;
+          this.emitEvent(runId, { type: 'permission-result', requestId, allow });
+          resolve(allow);
+        };
+        this.permissions.set(requestId, settle);
+        signal.addEventListener('abort', () => settle(false), { once: true });
+        this.emitEvent(runId, { type: 'permission-request', nodeId, requestId, tool, detail: describeTool(tool, input) });
+      });
+  }
+
+  /** 运行一个 Agent 并把事件推送到指定节点，返回最终产出 */
+  private async streamAgent(
+    runId: string,
+    nodeId: string,
+    agent: AgentId,
+    task: TaskSpec,
+    signal: AbortSignal,
+    extra: Partial<RunContext> = {},
+  ): Promise<string> {
+    let output = '';
+    const withModel: TaskSpec = { ...task, model: task.model ?? this.getModel(agent) };
+    for await (const ev of adapters[agent].run(withModel, {
+      mcpUrl: this.getMcpUrl(),
+      signal,
+      requestPermission: this.permissionHandler(runId, nodeId, signal),
+      ...extra,
+    })) {
+      this.emitEvent(runId, { type: 'node-event', nodeId, event: ev });
+      if (ev.kind === 'done') output = ev.output;
+    }
+    return output;
   }
 
   start(wf: Workflow): string {
@@ -35,7 +196,7 @@ export class WorkflowEngine extends EventEmitter {
     this.runs.set(run.id, run);
     const req = this.store.get('requirement')?.value.trim().replace(/\s+/g, ' ');
     const title = req ? (req.length > 40 ? req.slice(0, 40) + '…' : req) : wf.name;
-    this.emitEvent(run.id, { type: 'run-started', title, workflow: wf });
+    this.emitEvent(run.id, { type: 'run-started', title, workflow: wf, kind: 'workflow' });
     void this.execute(wf, run).finally(() => this.runs.delete(run.id));
     return run.id;
   }
@@ -62,12 +223,13 @@ export class WorkflowEngine extends EventEmitter {
     this.emitEvent(runId, { type: 'user-message', nodeId, text });
     this.emitEvent(runId, { type: 'node-state', nodeId, state: 'running' });
     try {
-      for await (const ev of adapters[info.agent].run(
+      await this.streamAgent(
+        runId,
+        nodeId,
+        info.agent,
         { prompt: text, cwd: info.workspace, resumeSessionId: info.sessionId },
-        { mcpUrl: this.getMcpUrl(), signal: abort.signal },
-      )) {
-        this.emitEvent(runId, { type: 'node-event', nodeId, event: ev });
-      }
+        abort.signal,
+      );
       this.emitEvent(runId, { type: 'node-state', nodeId, state: 'done' });
     } catch (err) {
       this.emitEvent(runId, {
@@ -175,14 +337,7 @@ export class WorkflowEngine extends EventEmitter {
     const agentId = node.data.agent;
     if (!agentId) throw new Error(`节点 ${node.data.title} 未选择 Agent`);
 
-    let output = '';
-    for await (const ev of adapters[agentId].run(
-      { prompt, cwd: wf.workspace },
-      { mcpUrl: this.getMcpUrl(), signal: run.abort.signal },
-    )) {
-      this.emitEvent(run.id, { type: 'node-event', nodeId: node.id, event: ev });
-      if (ev.kind === 'done') output = ev.output;
-    }
+    const output = await this.streamAgent(run.id, node.id, agentId, { prompt, cwd: wf.workspace }, run.abort.signal);
     this.store.set(`node:${node.data.title || node.id}`, output, agentId);
     return output;
   }
@@ -217,6 +372,15 @@ export class WorkflowEngine extends EventEmitter {
     const ev = { ...body, runId, ts: Date.now() } as RunEvent;
     this.emit('event', ev);
   }
+}
+
+/** 权限请求在界面上的简短描述 */
+function describeTool(tool: string, input: Record<string, unknown>): string {
+  if (typeof input.command === 'string') return input.command;
+  if (typeof input.file_path === 'string') return input.file_path;
+  if (typeof input.url === 'string') return input.url;
+  const s = JSON.stringify(input);
+  return s.length > 300 ? s.slice(0, 300) + '…' : s;
 }
 
 function assertAcyclic(wf: Workflow): void {

@@ -1,9 +1,19 @@
+import type { McpServerConfig } from '@anthropic-ai/claude-agent-sdk';
 import type { AgentEvent, AgentHealth, AgentId, TaskSpec } from '@shared/types';
 
 export interface RunContext {
   /** 平台本地 MCP 服务地址，Agent 通过它读写共享上下文 */
   mcpUrl: string;
   signal: AbortSignal;
+  /** 需要批准的工具调用交给界面上的用户决定；未提供时一律拒绝 */
+  requestPermission?(tool: string, input: Record<string, unknown>): Promise<boolean>;
+  /** 仅 Claude 使用：总负责人模式下的额外配置 */
+  claude?: {
+    systemPromptAppend?: string;
+    mcpServers?: Record<string, McpServerConfig>;
+    /** 不在提示词前附加协作说明（已在系统提示词中说明） */
+    skipPreamble?: boolean;
+  };
 }
 
 export interface AgentAdapter {

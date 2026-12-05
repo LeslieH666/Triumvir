@@ -22,11 +22,17 @@ export class CodexAdapter implements AgentAdapter {
   async *run(task: TaskSpec, ctx: RunContext): AsyncIterable<AgentEvent> {
     const codex = new Codex({
       // 把平台 MCP 服务注入 Codex 配置（等价于 config.toml 中的 [mcp_servers.hub]）
-      config: { mcp_servers: { hub: { url: ctx.mcpUrl } } },
+      // default_tools_approval_mode：hub 工具无需审批（approvalPolicy=never 时否则会被直接拒绝）
+      // network_access：允许沙箱内联网（npm install 等）
+      config: {
+        mcp_servers: { hub: { url: ctx.mcpUrl, default_tools_approval_mode: 'approve' } },
+        sandbox_workspace_write: { network_access: true },
+      },
     });
     const opts = {
       workingDirectory: task.cwd,
       skipGitRepoCheck: true,
+      model: task.model,
       sandboxMode: 'workspace-write' as const,
       approvalPolicy: 'never' as const,
     };
@@ -58,7 +64,12 @@ export class CodexAdapter implements AgentAdapter {
           } else if (item.type === 'mcp_tool_call') {
             yield { kind: 'tool', name: `${item.server}.${item.tool}` };
           } else if (item.type === 'error') {
-            yield { kind: 'error', text: item.message };
+            // Codex 把配置提示（如启用了实验特性）也作为 error item 发出，这类不影响执行，降级为状态
+            if (/^Under-development features enabled/i.test(item.message)) {
+              yield { kind: 'status', text: `Codex 提示：${item.message}` };
+            } else {
+              yield { kind: 'error', text: item.message };
+            }
           }
           break;
         }

@@ -11,6 +11,13 @@ import {
 import { join } from 'node:path';
 import type { AgentId, RunDetail, RunEvent, RunNodeRecord, RunSummary, Workflow } from '@shared/types';
 
+export interface ChatInfo {
+  workspace: string;
+  leadSessionId?: string;
+  /** 已分派的子任务：nodeId -> 记录（含原生会话 ID，用于 continue_task） */
+  tasks: Record<string, RunNodeRecord>;
+}
+
 interface RunMeta {
   summary: RunSummary;
   workspace: string;
@@ -34,6 +41,8 @@ export class RunStore extends EventEmitter {
       if (!existsSync(file)) continue;
       try {
         const meta = JSON.parse(readFileSync(file, 'utf8')) as RunMeta;
+        meta.summary.kind ??= 'workflow'; // 兼容旧记录
+        meta.summary.workspace ??= meta.workspace;
         // 上次 App 退出时仍在运行的任务
         if (meta.summary.status === 'running') {
           meta.summary.status = 'interrupted';
@@ -71,6 +80,15 @@ export class RunStore extends EventEmitter {
     return { agent: node.agent, sessionId: node.sessionId, workspace: meta.workspace };
   }
 
+  /** 对话任务的状态：工作区、总负责人会话、已分派子任务 */
+  chatInfo(runId: string): ChatInfo | null {
+    const meta = this.metas.get(runId);
+    if (!meta || meta.summary.kind !== 'chat') return null;
+    const tasks: Record<string, RunNodeRecord> = {};
+    for (const [id, n] of Object.entries(meta.nodes)) if (id !== 'lead') tasks[id] = n;
+    return { workspace: meta.workspace, leadSessionId: meta.nodes.lead?.sessionId, tasks };
+  }
+
   rename(id: string, title: string): void {
     const meta = this.metas.get(id);
     if (!meta) return;
@@ -91,12 +109,14 @@ export class RunStore extends EventEmitter {
       meta = {
         summary: {
           id: ev.runId,
+          kind: ev.kind,
           title: ev.title,
           workflowName: ev.workflow.name,
           status: 'running',
           startedAt: ev.ts,
           updatedAt: ev.ts,
           agents: [],
+          workspace: ev.workflow.workspace,
         },
         workspace: ev.workflow.workspace,
         workflow: ev.workflow,
@@ -106,6 +126,7 @@ export class RunStore extends EventEmitter {
       mkdirSync(join(this.dir, ev.runId), { recursive: true });
     }
     if (!meta) return;
+    const m = meta;
 
     appendFileSync(join(this.dir, ev.runId, 'events.jsonl'), JSON.stringify(ev) + '\n');
 
@@ -114,18 +135,23 @@ export class RunStore extends EventEmitter {
     let summaryChanged = ev.type === 'run-started';
     switch (ev.type) {
       case 'node-started':
-        meta.nodes[ev.nodeId] = { title: ev.title, nodeType: ev.nodeType, agent: ev.agent };
+        // 同一节点可能多次开始（追问 / continue_task），保留已有的会话 ID
+        m.nodes[ev.nodeId] = { ...m.nodes[ev.nodeId], title: ev.title, nodeType: ev.nodeType, agent: ev.agent };
         if (ev.agent && !s.agents.includes(ev.agent)) {
           s.agents.push(ev.agent);
           summaryChanged = true;
         }
         break;
       case 'node-state':
-        if (meta.nodes[ev.nodeId]) meta.nodes[ev.nodeId].state = ev.state;
+        if (m.nodes[ev.nodeId]) m.nodes[ev.nodeId].state = ev.state;
+        if (ev.state === 'running' && s.status !== 'running') {
+          s.status = 'running';
+          summaryChanged = true;
+        }
         break;
       case 'node-event': {
         const sid = ev.event.kind === 'session' || ev.event.kind === 'done' ? ev.event.sessionId : undefined;
-        if (sid && meta.nodes[ev.nodeId]) meta.nodes[ev.nodeId].sessionId = sid;
+        if (sid && m.nodes[ev.nodeId]) m.nodes[ev.nodeId].sessionId = sid;
         break;
       }
       case 'user-message':
@@ -136,7 +162,7 @@ export class RunStore extends EventEmitter {
         summaryChanged = true;
         break;
     }
-    this.writeMeta(meta);
+    this.writeMeta(m);
     if (summaryChanged) this.changed();
   }
 

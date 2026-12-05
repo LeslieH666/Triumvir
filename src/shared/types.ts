@@ -5,7 +5,7 @@ export type AgentId = 'claude' | 'codex' | 'antigravity';
 export const AGENT_LABELS: Record<AgentId, string> = {
   claude: 'Claude',
   codex: 'Codex',
-  antigravity: 'Antigravity',
+  antigravity: 'Gemini', // 通过 Antigravity.app 运行
 };
 
 export interface AgentHealth {
@@ -13,6 +13,8 @@ export interface AgentHealth {
   installed: boolean;
   loggedIn: boolean;
   version?: string;
+  /** 覆盖默认状态文字（如“未运行”） */
+  label?: string;
   detail?: string;
 }
 
@@ -30,7 +32,23 @@ export interface TaskSpec {
   cwd: string;
   /** 续接之前的会话（Claude session / Codex thread / Antigravity conversation） */
   resumeSessionId?: string;
+  /** 使用的模型；未指定时跟随各家自己的默认设置 */
+  model?: string;
 }
+
+// ---------- 模型 ----------
+
+export interface ModelOption {
+  value: string;
+  label: string;
+  description?: string;
+}
+
+/** 每个 Agent 可选的模型（value 为空串表示跟随该 Agent 自己的默认设置） */
+export type AgentModels = Record<AgentId, ModelOption[]>;
+
+/** 用户为每个 Agent 选择的模型 */
+export type ModelSettings = Partial<Record<AgentId, string>>;
 
 // ---------- 工作流 ----------
 
@@ -67,8 +85,10 @@ export interface Workflow {
 
 export type NodeRunState = 'pending' | 'running' | 'waiting' | 'done' | 'failed' | 'skipped';
 
+export type RunKind = 'workflow' | 'chat';
+
 export type RunEventBody =
-  | { type: 'run-started'; title: string; workflow: Workflow }
+  | { type: 'run-started'; title: string; workflow: Workflow; kind: RunKind }
   | {
       type: 'node-started';
       nodeId: string;
@@ -79,8 +99,11 @@ export type RunEventBody =
     }
   | { type: 'node-state'; nodeId: string; state: NodeRunState }
   | { type: 'node-event'; nodeId: string; event: AgentEvent }
-  /** 用户在对话模式里对某个节点会话的追问 */
+  /** 用户在对话模式里发出的消息（对话任务发给总负责人，工作流运行中为对某节点会话的追问） */
   | { type: 'user-message'; nodeId: string; text: string }
+  /** Agent 请求执行需要批准的工具（如运行命令），等待用户在界面上允许/拒绝 */
+  | { type: 'permission-request'; nodeId: string; requestId: string; tool: string; detail: string }
+  | { type: 'permission-result'; requestId: string; allow: boolean }
   | { type: 'run-finished'; ok: boolean; error?: string };
 
 /** 一次运行中的事件；同时用于实时推送和持久化（events.jsonl） */
@@ -92,12 +115,15 @@ export type RunStatus = 'running' | 'done' | 'failed' | 'cancelled' | 'interrupt
 
 export interface RunSummary {
   id: string;
+  kind: RunKind;
   title: string;
   workflowName: string;
   status: RunStatus;
   startedAt: number;
   updatedAt: number;
   agents: AgentId[];
+  /** 工作区（项目目录），用于按项目分组历史 */
+  workspace?: string;
 }
 
 export interface RunNodeRecord {

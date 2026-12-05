@@ -12,6 +12,10 @@ const on =
 
 const api: HubApi = {
   agentsHealth: () => ipcRenderer.invoke('agents:health'),
+  agentIcons: () => ipcRenderer.invoke('agents:icons'),
+  agentModels: (refresh) => ipcRenderer.invoke('agents:models', refresh),
+  modelSettings: () => ipcRenderer.invoke('settings:models'),
+  setModel: (agent, model) => ipcRenderer.invoke('settings:setModel', agent, model),
   contextList: () => ipcRenderer.invoke('context:list'),
   contextSet: (key, value) => ipcRenderer.invoke('context:set', key, value),
   contextDelete: (key) => ipcRenderer.invoke('context:delete', key),
@@ -28,6 +32,9 @@ const api: HubApi = {
   runsDelete: (runId) => ipcRenderer.invoke('runs:delete', runId),
   runsFollowUp: (runId, nodeId, text) => ipcRenderer.invoke('runs:followUp', runId, nodeId, text),
   onRunsChanged: on<RunSummary[]>('runs:changed'),
+  chatStart: (workspace, text) => ipcRenderer.invoke('chat:start', workspace, text),
+  chatSend: (runId, text) => ipcRenderer.invoke('chat:send', runId, text),
+  respondPermission: (requestId, allow) => ipcRenderer.invoke('run:permission', requestId, allow),
   pickDirectory: () => ipcRenderer.invoke('app:pickDirectory'),
   appInfo: () => ipcRenderer.invoke('app:info'),
 };

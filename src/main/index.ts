@@ -2,11 +2,14 @@ import { app, BrowserWindow, dialog, ipcMain } from 'electron';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import type { Workflow } from '@shared/types';
+import type { AgentId, Workflow } from '@shared/types';
+import { agentIcons } from './agents/icons';
+import { listModels } from './agents/models';
 import { adapters } from './agents/registry';
 import { ContextStore } from './context/store';
 import { startMcpServer } from './mcp/server';
 import { RunStore } from './runs/store';
+import { SettingsStore } from './settings';
 import { WorkflowEngine } from './workflow/engine';
 import { sampleWorkflow } from './workflow/sample';
 
@@ -36,7 +39,14 @@ async function bootstrap(): Promise<void> {
   const runs = new RunStore(join(dataDir(), 'runs'));
   runs.on('change', (list) => send('runs:changed', list));
 
-  const engine = new WorkflowEngine(store, () => mcpUrl);
+  const settings = new SettingsStore(join(dataDir(), 'settings.json'));
+
+  const engine = new WorkflowEngine(
+    store,
+    () => mcpUrl,
+    (runId) => runs.chatInfo(runId),
+    (agent) => settings.model(agent),
+  );
   engine.on('event', (ev) => {
     runs.record(ev); // 先落盘，再推送给界面
     send('run:event', ev);
@@ -44,6 +54,10 @@ async function bootstrap(): Promise<void> {
 
   // ---- Agent 管理 ----
   ipcMain.handle('agents:health', () => Promise.all(Object.values(adapters).map((a) => a.health())));
+  ipcMain.handle('agents:icons', () => agentIcons());
+  ipcMain.handle('agents:models', (_e, refresh?: boolean) => listModels(!!refresh));
+  ipcMain.handle('settings:models', () => settings.models());
+  ipcMain.handle('settings:setModel', (_e, agent: AgentId, model: string) => settings.setModel(agent, model));
 
   // ---- 共享上下文 ----
   ipcMain.handle('context:list', () => store.list());
@@ -81,6 +95,14 @@ async function bootstrap(): Promise<void> {
     if (!info) throw new Error('找不到该节点的会话');
     void engine.followUp(runId, nodeId, info, text);
   });
+
+  // ---- 对话任务（Claude 总负责人） ----
+  ipcMain.handle('chat:start', (_e, workspace: string, text: string) => {
+    if (!existsSync(workspace)) throw new Error(`工作区不存在：${workspace}`);
+    return engine.startChat(workspace, text);
+  });
+  ipcMain.handle('chat:send', (_e, runId: string, text: string) => engine.chatSend(runId, text));
+  ipcMain.handle('run:permission', (_e, requestId: string, allow: boolean) => engine.respondPermission(requestId, allow));
 
   ipcMain.handle('app:pickDirectory', async () => {
     const r = await dialog.showOpenDialog({ properties: ['openDirectory', 'createDirectory'] });

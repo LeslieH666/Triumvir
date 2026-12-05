@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react';
 import { AGENT_LABELS, type AgentHealth } from '@shared/types';
+import { AgentAvatar } from './AgentAvatar';
+import { ModelRow } from './ModelPicker';
 
 export function AgentPanel(): React.JSX.Element {
   const [health, setHealth] = useState<AgentHealth[]>([]);
@@ -22,10 +24,16 @@ export function AgentPanel(): React.JSX.Element {
       {health.map((h) => {
         const ok = h.installed && h.loggedIn;
         return (
-          <div key={h.id} className="agent-row" title={h.detail}>
-            <span className={`dot ${ok ? 'ok' : 'bad'}`} />
-            <span className="agent-name">{AGENT_LABELS[h.id]}</span>
-            <span className="muted">{!h.installed ? '未安装' : !h.loggedIn ? '未登录' : '就绪'}</span>
+          <div key={h.id} className="agent-card">
+            <div className="agent-row" title={h.detail}>
+              <span className="agent-avatar-wrap">
+                <AgentAvatar agent={h.id} />
+                <span className={`dot ${ok ? 'ok' : 'bad'}`} />
+              </span>
+              <span className="agent-name">{AGENT_LABELS[h.id]}</span>
+              <span className="muted">{h.label ?? (!h.installed ? '未安装' : !h.loggedIn ? '未登录' : '就绪')}</span>
+            </div>
+            <ModelRow agent={h.id} compact />
           </div>
         );
       })}
