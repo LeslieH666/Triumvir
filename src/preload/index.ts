@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron';
-import type { ContextEntry, RunEvent, RunSummary } from '@shared/types';
+import type { ContextEntry, QuotaMap, RunEvent, RunSummary } from '@shared/types';
 import type { HubApi } from './api';
 
 const on =
@@ -14,6 +14,8 @@ const api: HubApi = {
   agentsHealth: () => ipcRenderer.invoke('agents:health'),
   agentIcons: () => ipcRenderer.invoke('agents:icons'),
   agentModels: (refresh) => ipcRenderer.invoke('agents:models', refresh),
+  agentQuota: (refresh) => ipcRenderer.invoke('quota:get', refresh),
+  onQuotaChanged: on<QuotaMap>('quota:changed'),
   modelSettings: () => ipcRenderer.invoke('settings:models'),
   setModel: (agent, choice) => ipcRenderer.invoke('settings:setModel', agent, choice),
   themeMode: () => ipcRenderer.invoke('settings:theme'),

@@ -9,6 +9,7 @@ import { listModels, resolveModel } from './agents/models';
 import { adapters } from './agents/registry';
 import { ContextHub } from './context/store';
 import { startMcpServer } from './mcp/server';
+import { QuotaService } from './quota';
 import { RunStore } from './runs/store';
 import { SettingsStore } from './settings';
 import { WorkflowEngine } from './workflow/engine';
@@ -62,7 +63,7 @@ const workflowsDir = (): string => join(dataDir(), 'workflows');
 const defaultWorkspace = join(homedir(), 'AgentHub', 'workspace');
 
 function send(channel: string, payload: unknown): void {
-  win?.webContents.send(channel, payload);
+  if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(channel, payload);
 }
 
 async function bootstrap(): Promise<void> {
@@ -80,6 +81,17 @@ async function bootstrap(): Promise<void> {
   runs.on('change', (list) => send('runs:changed', list));
 
   const settings = new SettingsStore(join(dataDir(), 'settings.json'));
+  const quota = new QuotaService(() => settings.choice('antigravity')?.model);
+  let quotaRefresh: ReturnType<typeof setTimeout> | undefined;
+  quota.on('change', (value) => {
+    for (const window of BrowserWindow.getAllWindows()) {
+      if (!window.isDestroyed() && !window.webContents.isDestroyed()) window.webContents.send('quota:changed', value);
+    }
+  });
+  app.once('will-quit', () => {
+    clearTimeout(quotaRefresh);
+    quota.stop();
+  });
   // 外观由 nativeTheme 决定：界面 CSS 跟随 prefers-color-scheme，原生控件与窗口背景也随之切换
   nativeTheme.themeSource = settings.theme();
 
@@ -95,14 +107,25 @@ async function bootstrap(): Promise<void> {
   engine.on('event', (ev) => {
     runs.record(ev); // 先落盘，再推送给界面
     send('run:event', ev);
+    if (ev.type === 'run-finished') {
+      clearTimeout(quotaRefresh);
+      quotaRefresh = setTimeout(() => void quota.refreshAfterPending(), 3000);
+    }
   });
 
   // ---- Agent 管理 ----
   ipcMain.handle('agents:health', () => Promise.all(Object.values(adapters).map((a) => a.health())));
   ipcMain.handle('agents:icons', () => agentIcons());
   ipcMain.handle('agents:models', (_e, refresh?: boolean) => listModels(!!refresh));
+  ipcMain.handle('quota:get', (_e, refresh?: boolean) => quota.get(!!refresh));
+  quota.start();
   ipcMain.handle('settings:models', () => settings.models());
-  ipcMain.handle('settings:setModel', (_e, agent: AgentId, choice: ModelChoice) => settings.setModel(agent, choice));
+  ipcMain.handle('settings:setModel', (_e, agent: AgentId, choice: ModelChoice) => {
+    const before = settings.choice(agent)?.model;
+    const models = settings.setModel(agent, choice);
+    if (agent === 'antigravity' && before !== models[agent]?.model) void quota.refreshAfterPending();
+    return models;
+  });
   ipcMain.handle('settings:theme', () => settings.theme());
   ipcMain.handle('settings:setTheme', (_e, mode: ThemeMode) => {
     if (!['system', 'light', 'dark'].includes(mode)) throw new Error(`未知外观：${mode}`);

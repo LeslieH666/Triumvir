@@ -134,7 +134,7 @@ function codexConfiguredModel(): string | undefined {
 }
 
 /** SDK 自带的 codex 二进制：node_modules/@openai/codex-<平台>-<架构>/vendor/<triple>/bin/codex */
-function codexBinary(): string | null {
+export function codexBinary(): string | null {
   try {
     const pkgDir = dirname(requireFromHere.resolve(`@openai/codex-${process.platform}-${process.arch}/package.json`));
     const vendor = join(pkgDir, 'vendor');
@@ -162,11 +162,11 @@ const LEVEL = /^(.*?)\s*\((low|medium|high|xhigh|max)\)$/i;
  * 与 Antigravity 模型选择器一致：GetCascadeModelConfigData 的 clientModelConfigs。
  * “Gemini 4 Neon (High)” 拆成模型 “Gemini 4 Neon” + 思考强度 “High”；只保留 Gemini 系列（Claude 由 Claude 自己负责）。
  */
-async function geminiModels(): Promise<ModelOption[]> {
+export async function geminiModels(signal?: AbortSignal): Promise<ModelOption[]> {
   const head: ModelOption = { value: '', label: '默认', description: '跟随 Antigravity 设置' };
   let configs: ClientModelConfig[];
   try {
-    configs = (await languageServerCall<{ clientModelConfigs?: ClientModelConfig[] }>('GetCascadeModelConfigData'))
+    configs = (await languageServerCall<{ clientModelConfigs?: ClientModelConfig[] }>('GetCascadeModelConfigData', {}, signal))
       .clientModelConfigs ?? [];
   } catch {
     return [head, ...GEMINI_FALLBACK];

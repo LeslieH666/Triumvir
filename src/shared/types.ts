@@ -8,6 +8,33 @@ export const AGENT_LABELS: Record<AgentId, string> = {
   antigravity: 'Gemini', // 通过 Antigravity.app 运行
 };
 
+export interface QuotaWindow {
+  usedPercent: number; // 0–100，已用百分比
+  resetsAt?: number; // Unix 时间戳（毫秒）
+}
+
+export interface QuotaGroup {
+  name: string;
+  fiveHour?: QuotaWindow;
+  weekly?: QuotaWindow;
+}
+
+export interface AgentQuota {
+  agent: AgentId;
+  ok: boolean;
+  fiveHour?: QuotaWindow;
+  weekly?: QuotaWindow;
+  /** Antigravity 的模型组及当前选择对应的组名。 */
+  groups?: QuotaGroup[];
+  activeGroup?: string;
+  error?: string;
+  /** 额度可能已过时，例如来自本地会话日志。 */
+  stale?: boolean;
+  fetchedAt: number; // Unix 时间戳（毫秒）
+}
+
+export type QuotaMap = Record<AgentId, AgentQuota>;
+
 export interface AgentHealth {
   id: AgentId;
   installed: boolean;

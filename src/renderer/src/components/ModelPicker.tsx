@@ -3,6 +3,7 @@ import { AGENT_LABELS, ROLE_LABELS, type AgentId, type Role } from '@shared/type
 import { currentEffort, currentModel, modelLabel, refreshModels, setAgentModel, useAgentStore } from '../agentStore';
 import { Button, Icon, Menu, MenuLabel } from '../ui';
 import { AgentAvatar } from './AgentAvatar';
+import { QuotaMeter } from './QuotaMeter';
 
 const ORDER: AgentId[] = ['claude', 'codex', 'antigravity'];
 
@@ -23,11 +24,12 @@ export function ModelPicker(): React.JSX.Element {
 
   return (
     <div className="menu-anchor" ref={wrap}>
-      <button className="model-picker-btn" title="切换各 Agent 的模型" onClick={() => setOpen(!open)}>
+      <button className="model-picker-btn" title="切换各 Agent 模型并查看剩余额度" onClick={() => setOpen(!open)}>
         {ORDER.map((a) => (
           <span key={a} className="model-pill">
             <AgentAvatar agent={a} size="sm" />
             {modelLabel(store, a)}
+            <QuotaMeter agent={a} variant="pill" />
           </span>
         ))}
         <Icon name="chevron" size={12} className="ui-chip-caret" />
@@ -116,6 +118,7 @@ export function ModelRow({ agent, compact }: { agent: AgentId; compact?: boolean
           {AGENT_LABELS[agent]} {roleText(store, agent) && <span className="muted small">· {roleText(store, agent)}</span>}
         </div>
         <div className="muted small model-row-desc">{current?.description ?? ''}</div>
+        <QuotaMeter agent={agent} variant="compact" />
       </div>
       <div className="model-row-selects">
         {modelSelect}

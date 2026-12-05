@@ -1,10 +1,12 @@
-import type { AgentHealth, AgentId, AgentModels, ContextEntry, ModelChoice, ModelSettings, PermissionMode, RoleAssignment, RoleScores, RoleSettings, RunDetail, RunEvent, RunSummary, ThemeMode, Workflow } from '../shared/types';
+import type { AgentHealth, AgentId, AgentModels, ContextEntry, ModelChoice, ModelSettings, PermissionMode, QuotaMap, RoleAssignment, RoleScores, RoleSettings, RunDetail, RunEvent, RunSummary, ThemeMode, Workflow } from '../shared/types';
 
 export interface HubApi {
   agentsHealth(): Promise<AgentHealth[]>;
   /** 各 Agent 的头像（本机应用图标的 data URL） */
   agentIcons(): Promise<Partial<Record<AgentId, string>>>;
   agentModels(refresh?: boolean): Promise<AgentModels>;
+  agentQuota(refresh?: boolean): Promise<QuotaMap>;
+  onQuotaChanged(cb: (q: QuotaMap) => void): () => void;
   modelSettings(): Promise<ModelSettings>;
   setModel(agent: AgentId, choice: ModelChoice): Promise<ModelSettings>;
   themeMode(): Promise<ThemeMode>;

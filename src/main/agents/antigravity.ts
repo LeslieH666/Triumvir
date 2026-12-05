@@ -297,7 +297,11 @@ async function call<T>(ep: Endpoint, method: string, body: unknown, signal: Abor
 }
 
 /** 调用语言服务的 LanguageServerService（只读查询，如模型列表） */
-export async function languageServerCall<T>(method: string, body: unknown = {}): Promise<T> {
+export async function languageServerCall<T>(
+  method: string,
+  body: unknown = {},
+  signal = AbortSignal.timeout(10000),
+): Promise<T> {
   const ep = discover();
   if ('error' in ep) throw new Error(ep.error);
   const res = await fetch(`http://${ep.address}/exa.language_server_pb.LanguageServerService/${method}`, {
@@ -309,7 +313,7 @@ export async function languageServerCall<T>(method: string, body: unknown = {}):
       'x-codeium-csrf-token': ep.csrfToken,
     },
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(10000),
+    signal,
   });
   const text = await res.text();
   if (!res.ok) throw new Error(`Antigravity ${method} 失败（HTTP ${res.status}）：${text.slice(0, 300)}`);

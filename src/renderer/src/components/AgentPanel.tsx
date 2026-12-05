@@ -3,6 +3,8 @@ import { AGENT_LABELS, type AgentHealth } from '@shared/types';
 import { Button, Card, Section, StatusDot } from '../ui';
 import { AgentAvatar } from './AgentAvatar';
 import { ModelRow } from './ModelPicker';
+import { QuotaMeter } from './QuotaMeter';
+import { refreshQuota } from '../quotaStore';
 
 export function AgentPanel(): React.JSX.Element {
   const [health, setHealth] = useState<AgentHealth[]>([]);
@@ -10,6 +12,11 @@ export function AgentPanel(): React.JSX.Element {
 
   const refresh = (): void => {
     void window.hub.agentsHealth().then(setHealth);
+  };
+  // 手动刷新时连同额度一起强制重查；首次加载由额度存储自行完成
+  const refreshAll = (): void => {
+    refresh();
+    void refreshQuota();
   };
 
   useEffect(() => {
@@ -21,7 +28,7 @@ export function AgentPanel(): React.JSX.Element {
     <Section
       title="Agent"
       action={
-        <Button variant="link" onClick={refresh}>
+        <Button variant="link" onClick={refreshAll}>
           刷新
         </Button>
       }
@@ -39,6 +46,7 @@ export function AgentPanel(): React.JSX.Element {
               <span className="agent-state">{h.label ?? (!h.installed ? '未安装' : !h.loggedIn ? '未登录' : '就绪')}</span>
             </div>
             <ModelRow agent={h.id} compact />
+            <QuotaMeter agent={h.id} />
           </Card>
         );
       })}
