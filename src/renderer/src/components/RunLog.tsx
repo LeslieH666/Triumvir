@@ -1,24 +1,31 @@
 import { useEffect, useRef } from 'react';
-import type { AgentEvent } from '@shared/types';
+import type { AgentEvent, RunEvent } from '@shared/types';
 
-export interface LogLine {
-  ts: number;
-  nodeId: string;
-  event: AgentEvent;
-}
-
-export function RunLog({ logs, titleOf }: { logs: LogLine[]; titleOf(id: string): string }): React.JSX.Element {
+/** 面板模式下的紧凑日志视图 */
+export function RunLog({ events, titleOf }: { events: RunEvent[]; titleOf(id: string): string }): React.JSX.Element {
   const end = useRef<HTMLDivElement>(null);
-  useEffect(() => end.current?.scrollIntoView({ block: 'end' }), [logs]);
+  useEffect(() => {
+    void end.current?.scrollIntoView({ block: 'end' });
+  }, [events.length]);
+  const lines = events.flatMap((ev) => {
+    if (ev.type === 'node-event') {
+      if (ev.event.kind === 'session') return [];
+      return [{ node: ev.nodeId, cls: ev.event.kind, text: render(ev.event) }];
+    }
+    if (ev.type === 'user-message') return [{ node: ev.nodeId, cls: 'user', text: `你：${ev.text}` }];
+    if (ev.type === 'run-finished')
+      return [{ node: '', cls: 'status', text: ev.ok ? '✅ 运行完成' : `❌ 运行结束：${ev.error ?? ''}` }];
+    return [];
+  });
 
   return (
     <section className="panel runlog">
       <h3>运行日志</h3>
       <div className="runlog-body">
-        {logs.length === 0 && <div className="muted">尚未运行。</div>}
-        {logs.map((l, i) => (
-          <div key={i} className={`log log-${l.event.kind}`}>
-            {l.nodeId && <span className="log-node">[{titleOf(l.nodeId)}]</span>} {render(l.event)}
+        {lines.length === 0 && <div className="muted">尚未运行。</div>}
+        {lines.map((l, i) => (
+          <div key={i} className={`log log-${l.cls}`}>
+            {l.node && <span className="log-node">[{titleOf(l.node)}]</span>} {l.text}
           </div>
         ))}
         <div ref={end} />

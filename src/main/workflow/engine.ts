@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
-import type { NodeRunState, RunEvent, Workflow, WorkflowNode } from '@shared/types';
+import type { AgentId, NodeRunState, RunEvent, RunEventBody, Workflow, WorkflowNode } from '@shared/types';
 import { adapters } from '../agents/registry';
 import type { ContextStore } from '../context/store';
 
@@ -19,6 +19,8 @@ interface ActiveRun {
  */
 export class WorkflowEngine extends EventEmitter {
   private runs = new Map<string, ActiveRun>();
+  /** 对话模式中的追问：runId -> 中止控制器 */
+  private followUps = new Map<string, AbortController>();
 
   constructor(
     private readonly store: ContextStore,
@@ -31,13 +33,52 @@ export class WorkflowEngine extends EventEmitter {
     assertAcyclic(wf);
     const run: ActiveRun = { id: randomUUID(), abort: new AbortController(), approvals: new Map() };
     this.runs.set(run.id, run);
-    this.emitEvent({ type: 'run-started', runId: run.id, workflowId: wf.id });
+    const req = this.store.get('requirement')?.value.trim().replace(/\s+/g, ' ');
+    const title = req ? (req.length > 40 ? req.slice(0, 40) + '…' : req) : wf.name;
+    this.emitEvent(run.id, { type: 'run-started', title, workflow: wf });
     void this.execute(wf, run).finally(() => this.runs.delete(run.id));
     return run.id;
   }
 
   cancel(runId: string): void {
     this.runs.get(runId)?.abort.abort();
+    this.followUps.get(runId)?.abort();
+  }
+
+  isBusy(runId: string): boolean {
+    return this.runs.has(runId) || this.followUps.has(runId);
+  }
+
+  /** 在已有节点会话上继续对话（Claude resume / Codex resumeThread / Antigravity send-message） */
+  async followUp(
+    runId: string,
+    nodeId: string,
+    info: { agent: AgentId; sessionId?: string; workspace: string },
+    text: string,
+  ): Promise<void> {
+    if (this.isBusy(runId)) throw new Error('该运行仍在进行中，请等待完成后再追问');
+    const abort = new AbortController();
+    this.followUps.set(runId, abort);
+    this.emitEvent(runId, { type: 'user-message', nodeId, text });
+    this.emitEvent(runId, { type: 'node-state', nodeId, state: 'running' });
+    try {
+      for await (const ev of adapters[info.agent].run(
+        { prompt: text, cwd: info.workspace, resumeSessionId: info.sessionId },
+        { mcpUrl: this.getMcpUrl(), signal: abort.signal },
+      )) {
+        this.emitEvent(runId, { type: 'node-event', nodeId, event: ev });
+      }
+      this.emitEvent(runId, { type: 'node-state', nodeId, state: 'done' });
+    } catch (err) {
+      this.emitEvent(runId, {
+        type: 'node-event',
+        nodeId,
+        event: { kind: 'error', text: err instanceof Error ? err.message : String(err) },
+      });
+      this.emitEvent(runId, { type: 'node-state', nodeId, state: 'failed' });
+    } finally {
+      this.followUps.delete(runId);
+    }
   }
 
   approve(runId: string, nodeId: string, approved: boolean): void {
@@ -52,7 +93,7 @@ export class WorkflowEngine extends EventEmitter {
 
     const setState = (nodeId: string, s: NodeRunState): void => {
       state.set(nodeId, s);
-      this.emitEvent({ type: 'node-state', runId: run.id, nodeId, state: s });
+      this.emitEvent(run.id, { type: 'node-state', nodeId, state: s });
     };
 
     const running = new Map<string, Promise<void>>();
@@ -70,17 +111,28 @@ export class WorkflowEngine extends EventEmitter {
         (n) => state.get(n.id) === 'pending' && preds.get(n.id)!.every((p) => state.get(p) === 'done'),
       );
       for (const node of ready) {
+        const prompt =
+          node.type === 'agent'
+            ? this.renderPrompt(node.data.prompt ?? '', node, preds.get(node.id)!, outputs, wf)
+            : undefined;
+        this.emitEvent(run.id, {
+          type: 'node-started',
+          nodeId: node.id,
+          title: node.data.title,
+          nodeType: node.type,
+          agent: node.data.agent,
+          prompt,
+        });
         setState(node.id, node.type === 'human' ? 'waiting' : 'running');
-        const p = this.runNode(wf, node, preds.get(node.id)!, outputs, run)
+        const p = this.runNode(wf, node, preds.get(node.id)!, outputs, run, prompt ?? '')
           .then((out) => {
             outputs.set(node.id, out);
             setState(node.id, 'done');
           })
           .catch((err: unknown) => {
             failed = true;
-            this.emitEvent({
+            this.emitEvent(run.id, {
               type: 'node-event',
-              runId: run.id,
               nodeId: node.id,
               event: { kind: 'error', text: err instanceof Error ? err.message : String(err) },
             });
@@ -95,9 +147,8 @@ export class WorkflowEngine extends EventEmitter {
 
     await Promise.allSettled(running.values());
     const aborted = run.abort.signal.aborted;
-    this.emitEvent({
+    this.emitEvent(run.id, {
       type: 'run-finished',
-      runId: run.id,
       ok: !failed && !aborted,
       error: aborted ? '已取消' : failed ? '有节点失败' : undefined,
     });
@@ -109,6 +160,7 @@ export class WorkflowEngine extends EventEmitter {
     predIds: string[],
     outputs: Map<string, string>,
     run: ActiveRun,
+    prompt: string,
   ): Promise<string> {
     if (node.type === 'human') {
       const approved = await new Promise<boolean>((resolve, reject) => {
@@ -122,14 +174,13 @@ export class WorkflowEngine extends EventEmitter {
 
     const agentId = node.data.agent;
     if (!agentId) throw new Error(`节点 ${node.data.title} 未选择 Agent`);
-    const prompt = this.renderPrompt(node.data.prompt ?? '', node, predIds, outputs, wf);
 
     let output = '';
     for await (const ev of adapters[agentId].run(
       { prompt, cwd: wf.workspace },
       { mcpUrl: this.getMcpUrl(), signal: run.abort.signal },
     )) {
-      this.emitEvent({ type: 'node-event', runId: run.id, nodeId: node.id, event: ev });
+      this.emitEvent(run.id, { type: 'node-event', nodeId: node.id, event: ev });
       if (ev.kind === 'done') output = ev.output;
     }
     this.store.set(`node:${node.data.title || node.id}`, output, agentId);
@@ -162,7 +213,8 @@ export class WorkflowEngine extends EventEmitter {
     return `## 当前任务：${node.data.title}\n${text}`;
   }
 
-  private emitEvent(ev: RunEvent): void {
+  private emitEvent(runId: string, body: RunEventBody): void {
+    const ev = { ...body, runId, ts: Date.now() } as RunEvent;
     this.emit('event', ev);
   }
 }

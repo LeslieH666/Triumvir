@@ -1,0 +1,151 @@
+import { EventEmitter } from 'node:events';
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { join } from 'node:path';
+import type { AgentId, RunDetail, RunEvent, RunNodeRecord, RunSummary, Workflow } from '@shared/types';
+
+interface RunMeta {
+  summary: RunSummary;
+  workspace: string;
+  workflow: Workflow;
+  nodes: Record<string, RunNodeRecord>;
+}
+
+/**
+ * 运行历史：平台自己的统一记录，不依赖三家原生记录的保留策略。
+ *   runs/<runId>/run.json      摘要、工作流快照、节点 → 原生会话 ID 映射
+ *   runs/<runId>/events.jsonl  完整事件流（对话模式与回放的数据源）
+ */
+export class RunStore extends EventEmitter {
+  private metas = new Map<string, RunMeta>();
+
+  constructor(private readonly dir: string) {
+    super();
+    mkdirSync(dir, { recursive: true });
+    for (const id of readdirSync(dir)) {
+      const file = join(dir, id, 'run.json');
+      if (!existsSync(file)) continue;
+      try {
+        const meta = JSON.parse(readFileSync(file, 'utf8')) as RunMeta;
+        // 上次 App 退出时仍在运行的任务
+        if (meta.summary.status === 'running') {
+          meta.summary.status = 'interrupted';
+          this.writeMeta(meta);
+        }
+        this.metas.set(id, meta);
+      } catch {
+        // 损坏的记录直接忽略
+      }
+    }
+  }
+
+  list(): RunSummary[] {
+    return [...this.metas.values()].map((m) => m.summary).sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  get(id: string): RunDetail | null {
+    const meta = this.metas.get(id);
+    if (!meta) return null;
+    const file = join(this.dir, id, 'events.jsonl');
+    const events = existsSync(file)
+      ? readFileSync(file, 'utf8')
+          .split('\n')
+          .filter(Boolean)
+          .map((l) => JSON.parse(l) as RunEvent)
+      : [];
+    return { summary: meta.summary, nodes: meta.nodes, events };
+  }
+
+  /** 追问时需要：节点用的是哪个 Agent、原生会话 ID、工作目录 */
+  nodeSession(runId: string, nodeId: string): { agent: AgentId; sessionId?: string; workspace: string } | null {
+    const meta = this.metas.get(runId);
+    const node = meta?.nodes[nodeId];
+    if (!meta || !node?.agent) return null;
+    return { agent: node.agent, sessionId: node.sessionId, workspace: meta.workspace };
+  }
+
+  rename(id: string, title: string): void {
+    const meta = this.metas.get(id);
+    if (!meta) return;
+    meta.summary.title = title.trim() || meta.summary.title;
+    this.writeMeta(meta);
+    this.changed();
+  }
+
+  delete(id: string): void {
+    if (!this.metas.delete(id)) return;
+    rmSync(join(this.dir, id), { recursive: true, force: true });
+    this.changed();
+  }
+
+  record(ev: RunEvent): void {
+    let meta = this.metas.get(ev.runId);
+    if (ev.type === 'run-started') {
+      meta = {
+        summary: {
+          id: ev.runId,
+          title: ev.title,
+          workflowName: ev.workflow.name,
+          status: 'running',
+          startedAt: ev.ts,
+          updatedAt: ev.ts,
+          agents: [],
+        },
+        workspace: ev.workflow.workspace,
+        workflow: ev.workflow,
+        nodes: {},
+      };
+      this.metas.set(ev.runId, meta);
+      mkdirSync(join(this.dir, ev.runId), { recursive: true });
+    }
+    if (!meta) return;
+
+    appendFileSync(join(this.dir, ev.runId, 'events.jsonl'), JSON.stringify(ev) + '\n');
+
+    const s = meta.summary;
+    s.updatedAt = ev.ts;
+    let summaryChanged = ev.type === 'run-started';
+    switch (ev.type) {
+      case 'node-started':
+        meta.nodes[ev.nodeId] = { title: ev.title, nodeType: ev.nodeType, agent: ev.agent };
+        if (ev.agent && !s.agents.includes(ev.agent)) {
+          s.agents.push(ev.agent);
+          summaryChanged = true;
+        }
+        break;
+      case 'node-state':
+        if (meta.nodes[ev.nodeId]) meta.nodes[ev.nodeId].state = ev.state;
+        break;
+      case 'node-event': {
+        const sid = ev.event.kind === 'session' || ev.event.kind === 'done' ? ev.event.sessionId : undefined;
+        if (sid && meta.nodes[ev.nodeId]) meta.nodes[ev.nodeId].sessionId = sid;
+        break;
+      }
+      case 'user-message':
+        summaryChanged = true; // 追问会把这条记录顶到列表最前
+        break;
+      case 'run-finished':
+        s.status = ev.ok ? 'done' : ev.error === '已取消' ? 'cancelled' : 'failed';
+        summaryChanged = true;
+        break;
+    }
+    this.writeMeta(meta);
+    if (summaryChanged) this.changed();
+  }
+
+  private writeMeta(meta: RunMeta): void {
+    mkdirSync(join(this.dir, meta.summary.id), { recursive: true });
+    writeFileSync(join(this.dir, meta.summary.id, 'run.json'), JSON.stringify(meta, null, 2));
+  }
+
+  private changed(): void {
+    this.emit('change', this.list());
+  }
+}

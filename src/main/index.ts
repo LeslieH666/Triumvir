@@ -6,6 +6,7 @@ import type { Workflow } from '@shared/types';
 import { adapters } from './agents/registry';
 import { ContextStore } from './context/store';
 import { startMcpServer } from './mcp/server';
+import { RunStore } from './runs/store';
 import { WorkflowEngine } from './workflow/engine';
 import { sampleWorkflow } from './workflow/sample';
 
@@ -32,8 +33,14 @@ async function bootstrap(): Promise<void> {
   const { url } = await startMcpServer(store, MCP_PORT);
   mcpUrl = url;
 
+  const runs = new RunStore(join(dataDir(), 'runs'));
+  runs.on('change', (list) => send('runs:changed', list));
+
   const engine = new WorkflowEngine(store, () => mcpUrl);
-  engine.on('event', (ev) => send('run:event', ev));
+  engine.on('event', (ev) => {
+    runs.record(ev); // 先落盘，再推送给界面
+    send('run:event', ev);
+  });
 
   // ---- Agent 管理 ----
   ipcMain.handle('agents:health', () => Promise.all(Object.values(adapters).map((a) => a.health())));
@@ -60,6 +67,20 @@ async function bootstrap(): Promise<void> {
   ipcMain.handle('workflow:approve', (_e, runId: string, nodeId: string, ok: boolean) =>
     engine.approve(runId, nodeId, ok),
   );
+
+  // ---- 运行历史 / 对话 ----
+  ipcMain.handle('runs:list', () => runs.list());
+  ipcMain.handle('runs:get', (_e, runId: string) => runs.get(runId));
+  ipcMain.handle('runs:rename', (_e, runId: string, title: string) => runs.rename(runId, title));
+  ipcMain.handle('runs:delete', (_e, runId: string) => {
+    if (engine.isBusy(runId)) throw new Error('运行中的任务不能删除，请先停止');
+    runs.delete(runId);
+  });
+  ipcMain.handle('runs:followUp', (_e, runId: string, nodeId: string, text: string) => {
+    const info = runs.nodeSession(runId, nodeId);
+    if (!info) throw new Error('找不到该节点的会话');
+    void engine.followUp(runId, nodeId, info, text);
+  });
 
   ipcMain.handle('app:pickDirectory', async () => {
     const r = await dialog.showOpenDialog({ properties: ['openDirectory', 'createDirectory'] });

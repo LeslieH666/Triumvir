@@ -67,11 +67,52 @@ export interface Workflow {
 
 export type NodeRunState = 'pending' | 'running' | 'waiting' | 'done' | 'failed' | 'skipped';
 
-export type RunEvent =
-  | { type: 'run-started'; runId: string; workflowId: string }
-  | { type: 'node-state'; runId: string; nodeId: string; state: NodeRunState }
-  | { type: 'node-event'; runId: string; nodeId: string; event: AgentEvent }
-  | { type: 'run-finished'; runId: string; ok: boolean; error?: string };
+export type RunEventBody =
+  | { type: 'run-started'; title: string; workflow: Workflow }
+  | {
+      type: 'node-started';
+      nodeId: string;
+      title: string;
+      nodeType: WorkflowNodeType;
+      agent?: AgentId;
+      prompt?: string;
+    }
+  | { type: 'node-state'; nodeId: string; state: NodeRunState }
+  | { type: 'node-event'; nodeId: string; event: AgentEvent }
+  /** 用户在对话模式里对某个节点会话的追问 */
+  | { type: 'user-message'; nodeId: string; text: string }
+  | { type: 'run-finished'; ok: boolean; error?: string };
+
+/** 一次运行中的事件；同时用于实时推送和持久化（events.jsonl） */
+export type RunEvent = RunEventBody & { runId: string; ts: number };
+
+// ---------- 运行历史 ----------
+
+export type RunStatus = 'running' | 'done' | 'failed' | 'cancelled' | 'interrupted';
+
+export interface RunSummary {
+  id: string;
+  title: string;
+  workflowName: string;
+  status: RunStatus;
+  startedAt: number;
+  updatedAt: number;
+  agents: AgentId[];
+}
+
+export interface RunNodeRecord {
+  title: string;
+  nodeType: WorkflowNodeType;
+  agent?: AgentId;
+  sessionId?: string;
+  state?: NodeRunState;
+}
+
+export interface RunDetail {
+  summary: RunSummary;
+  nodes: Record<string, RunNodeRecord>;
+  events: RunEvent[];
+}
 
 // ---------- 共享上下文 ----------
 

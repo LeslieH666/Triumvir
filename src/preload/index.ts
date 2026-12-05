@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron';
-import type { ContextEntry, RunEvent } from '@shared/types';
+import type { ContextEntry, RunEvent, RunSummary } from '@shared/types';
 import type { HubApi } from './api';
 
 const on =
@@ -22,6 +22,12 @@ const api: HubApi = {
   workflowCancel: (runId) => ipcRenderer.invoke('workflow:cancel', runId),
   workflowApprove: (runId, nodeId, ok) => ipcRenderer.invoke('workflow:approve', runId, nodeId, ok),
   onRunEvent: on<RunEvent>('run:event'),
+  runsList: () => ipcRenderer.invoke('runs:list'),
+  runsGet: (runId) => ipcRenderer.invoke('runs:get', runId),
+  runsRename: (runId, title) => ipcRenderer.invoke('runs:rename', runId, title),
+  runsDelete: (runId) => ipcRenderer.invoke('runs:delete', runId),
+  runsFollowUp: (runId, nodeId, text) => ipcRenderer.invoke('runs:followUp', runId, nodeId, text),
+  onRunsChanged: on<RunSummary[]>('runs:changed'),
   pickDirectory: () => ipcRenderer.invoke('app:pickDirectory'),
   appInfo: () => ipcRenderer.invoke('app:info'),
 };
