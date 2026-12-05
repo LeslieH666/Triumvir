@@ -9,7 +9,10 @@ npm install        # 会自动下载 Electron 二进制
 npm run dev        # 开发模式（热更新）
 npm run build && npm start   # 生产构建后运行
 npm run typecheck
+npm run dist       # 打包、临时签名并安装到 /Applications/Triumvir.app
 ```
+
+`npm run dist`（scripts/install-mac.sh）会先类型检查和构建，再原子替换 /Applications 里的 Triumvir：正在运行的 Triumvir 不会被打断，退出后重新打开即为新版本，因此也可以在 Triumvir 里让 Agent 自己运行它。安装完会删除 `dist/` 并注销它，启动台里不会出现两个 Triumvir。只想打包不安装用 `npm run package`。
 
 前置条件：本机已登录各家 Agent——`~/.claude`（Claude）、`~/.codex/auth.json`（Codex）、Antigravity.app 已安装并运行。
 
