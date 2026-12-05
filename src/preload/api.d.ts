@@ -1,4 +1,4 @@
-import type { AgentHealth, AgentId, AgentModels, ContextEntry, ModelSettings, RunDetail, RunEvent, RunSummary, Workflow } from '../shared/types';
+import type { AgentHealth, AgentId, AgentModels, ContextEntry, ModelChoice, ModelSettings, RunDetail, RunEvent, RunSummary, ThemeMode, Workflow } from '../shared/types';
 
 export interface HubApi {
   agentsHealth(): Promise<AgentHealth[]>;
@@ -6,11 +6,14 @@ export interface HubApi {
   agentIcons(): Promise<Partial<Record<AgentId, string>>>;
   agentModels(refresh?: boolean): Promise<AgentModels>;
   modelSettings(): Promise<ModelSettings>;
-  setModel(agent: AgentId, model: string): Promise<ModelSettings>;
-  contextList(): Promise<ContextEntry[]>;
+  setModel(agent: AgentId, choice: ModelChoice): Promise<ModelSettings>;
+  themeMode(): Promise<ThemeMode>;
+  setThemeMode(mode: ThemeMode): Promise<ThemeMode>;
+  /** scope：对话任务的 runId；省略为全局 */
+  contextList(scope?: string): Promise<ContextEntry[]>;
   contextSet(key: string, value: string): Promise<ContextEntry>;
   contextDelete(key: string): Promise<void>;
-  onContextChanged(cb: (list: ContextEntry[]) => void): () => void;
+  onContextChanged(cb: (e: { scope: string; list: ContextEntry[] }) => void): () => void;
   workflowList(): Promise<Workflow[]>;
   workflowSave(wf: Workflow): Promise<void>;
   workflowRun(wf: Workflow): Promise<string>;

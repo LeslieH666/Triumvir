@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { ContextEntry } from '@shared/types';
 
@@ -44,5 +44,39 @@ export class ContextStore extends EventEmitter {
   private persist(): void {
     mkdirSync(dirname(this.file), { recursive: true });
     writeFileSync(this.file, JSON.stringify(this.list(), null, 2));
+  }
+}
+
+export const GLOBAL_SCOPE = 'global';
+
+/**
+ * 按作用域隔离的共享上下文：每个对话任务一份（scope = runId），工作流沿用全局一份。
+ * 避免新任务读到旧任务的约定和产出。
+ */
+export class ContextHub extends EventEmitter {
+  private stores = new Map<string, ContextStore>();
+
+  constructor(
+    private readonly globalFile: string,
+    private readonly dir: string,
+  ) {
+    super();
+  }
+
+  scope(id: string = GLOBAL_SCOPE): ContextStore {
+    const key = /^[\w-]+$/.test(id) ? id : GLOBAL_SCOPE;
+    let store = this.stores.get(key);
+    if (!store) {
+      store = new ContextStore(key === GLOBAL_SCOPE ? this.globalFile : `${this.dir}/${key}.json`);
+      store.on('change', (list: ContextEntry[]) => this.emit('change', key, list));
+      this.stores.set(key, store);
+    }
+    return store;
+  }
+
+  drop(id: string): void {
+    if (id === GLOBAL_SCOPE) return;
+    this.stores.delete(id);
+    rmSync(`${this.dir}/${id}.json`, { force: true });
   }
 }

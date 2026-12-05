@@ -48,11 +48,33 @@ export class RunStore extends EventEmitter {
           meta.summary.status = 'interrupted';
           this.writeMeta(meta);
         }
+        // 中断时仍在运行/待确认的节点：补写“已中断”，避免之后追问时它们又显示为进行中
+        this.closeDanglingNodes(id);
         this.metas.set(id, meta);
       } catch {
         // 损坏的记录直接忽略
       }
     }
+  }
+
+  private closeDanglingNodes(id: string): void {
+    const file = join(this.dir, id, 'events.jsonl');
+    if (!existsSync(file)) return;
+    const last = new Map<string, string>();
+    for (const line of readFileSync(file, 'utf8').split('\n')) {
+      if (!line) continue;
+      try {
+        const ev = JSON.parse(line) as RunEvent;
+        if (ev.type === 'node-state') last.set(ev.nodeId, ev.state);
+      } catch {
+        // 跳过损坏的行
+      }
+    }
+    const ts = Date.now();
+    const fix = [...last]
+      .filter(([, st]) => st === 'running' || st === 'waiting')
+      .map(([nodeId]) => JSON.stringify({ type: 'node-state', nodeId, state: 'interrupted', runId: id, ts }) + '\n');
+    if (fix.length) appendFileSync(file, fix.join(''));
   }
 
   list(): RunSummary[] {

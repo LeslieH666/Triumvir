@@ -1,4 +1,5 @@
 import type { Node } from '@xyflow/react';
+import { Button, Field, Section } from '../ui';
 import { AGENT_LABELS, type AgentId, type WorkflowNodeData } from '@shared/types';
 import type { FlowNodeData } from './FlowNode';
 
@@ -11,16 +12,13 @@ interface Props {
 export function Inspector({ node, onChange, onDelete }: Props): React.JSX.Element {
   const isAgent = node.type === 'agent';
   return (
-    <section className="panel inspector">
-      <h3>节点设置</h3>
-      <label>
-        标题
+    <Section title="节点设置" className="inspector">
+      <Field label="标题">
         <input value={node.data.title} onChange={(e) => onChange({ title: e.target.value })} />
-      </label>
+      </Field>
       {isAgent && (
         <>
-          <label>
-            Agent
+          <Field label="Agent">
             <select value={node.data.agent} onChange={(e) => onChange({ agent: e.target.value as AgentId })}>
               {(Object.keys(AGENT_LABELS) as AgentId[]).map((id) => (
                 <option key={id} value={id}>
@@ -28,23 +26,22 @@ export function Inspector({ node, onChange, onDelete }: Props): React.JSX.Elemen
                 </option>
               ))}
             </select>
-          </label>
-          <label>
-            任务提示词
+          </Field>
+          <Field label="任务提示词" hint="上游节点的产出会自动附加到提示词后。">
             <textarea
               rows={10}
               value={node.data.prompt ?? ''}
               onChange={(e) => onChange({ prompt: e.target.value })}
               placeholder="可用 {{context.key}} 引用共享上下文，{{nodes.节点ID}} 引用某个节点的产出。上游节点产出会自动附加。"
             />
-          </label>
-          <div className="muted">节点 ID：{node.id}</div>
+          </Field>
+          <div className="inspector-meta">节点 ID：{node.id}</div>
         </>
       )}
-      {!isAgent && <div className="muted">运行到此节点时会暂停，等你批准后继续。</div>}
-      <button className="danger" onClick={onDelete}>
+      {!isAgent && <div className="inspector-meta">运行到此节点时会暂停，等你批准后继续。</div>}
+      <Button variant="danger" icon="trash" onClick={onDelete}>
         删除节点
-      </button>
-    </section>
+      </Button>
+    </Section>
   );
 }

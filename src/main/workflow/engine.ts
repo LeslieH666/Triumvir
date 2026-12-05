@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
-import type { AgentId, NodeRunState, RunEvent, RunEventBody, TaskSpec, Workflow, WorkflowNode } from '@shared/types';
+import type { AgentId, ModelChoice, NodeRunState, RunEvent, RunEventBody, TaskSpec, Workflow, WorkflowNode } from '@shared/types';
 import { adapters } from '../agents/registry';
 import type { RunContext } from '../agents/types';
 import type { ContextStore } from '../context/store';
@@ -33,7 +33,7 @@ export class WorkflowEngine extends EventEmitter {
     /** 读取对话任务的最新状态（由运行记录提供，App 重启后仍可续接） */
     private readonly chatLookup: (runId: string) => ChatInfo | null,
     /** 用户为各 Agent 选择的模型 */
-    private readonly getModel: (agent: AgentId) => string | undefined = () => undefined,
+    private readonly getModel: (agent: AgentId) => Promise<ModelChoice> = async () => ({}),
   ) {
     super();
   }
@@ -177,9 +177,11 @@ export class WorkflowEngine extends EventEmitter {
     extra: Partial<RunContext> = {},
   ): Promise<string> {
     let output = '';
-    const withModel: TaskSpec = { ...task, model: task.model ?? this.getModel(agent) };
+    const choice = await this.getModel(agent);
+    const withModel: TaskSpec = { ...task, model: task.model ?? choice.model, effort: task.effort ?? choice.effort };
     for await (const ev of adapters[agent].run(withModel, {
-      mcpUrl: this.getMcpUrl(),
+      // 对话任务使用自己的共享上下文（/mcp/<runId>），工作流使用全局的
+      mcpUrl: this.chatLookup(runId) ? `${this.getMcpUrl()}/${runId}` : this.getMcpUrl(),
       signal,
       requestPermission: this.permissionHandler(runId, nodeId, signal),
       ...extra,

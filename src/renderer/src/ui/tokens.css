@@ -1,0 +1,99 @@
+/*
+ * Agent Hub UI · 设计令牌（主题的唯一来源）
+ *
+ * 风格「墨与纸 + 鸢尾紫」：
+ * - 暖调中性色作为底，像纸面与墨迹，安静、克制；
+ * - 品牌色只有一种「鸢尾紫 Iris」，代表「你」——指挥三个 Agent 的人：
+ *   你的消息、你的确认、运行按钮、焦点与链接都用它；
+ * - 三家 Agent 的品牌色只用于头像、节点标记等身份标识，不进入界面框架。
+ *
+ * 分层：原始色板（--iris-* 等）→ 语义令牌（--bg-*、--text-*、--accent…）→ 组件。
+ * 组件只用语义令牌。每个语义令牌用 light-dark(浅色, 深色) 只定义一次，
+ * 按所在元素的 color-scheme 取值：
+ *   - 全局跟随 nativeTheme（跟随系统 / 浅色 / 深色由主进程设置）；
+ *   - .theme-light / .theme-dark 可把任意区域固定为某个主题（组件库页面并排展示用）。
+ */
+
+:root {
+  color-scheme: light dark;
+
+  /* ---- 原始色板 ---- */
+  --iris-400: #9d93ff;
+  --iris-500: #8478ff;
+  --iris-600: #6a5cf0;
+  --iris-700: #5747d9;
+
+  /* 三家 Agent 的身份色（不随主题变化） */
+  --claude: #d97757;
+  --codex: #10a37f;
+  --antigravity: #4c8bf5;
+
+  /* ---- 尺度 ---- */
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+  --radius-full: 999px;
+
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+
+  --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Hiragino Sans GB', sans-serif;
+  --font-mono: 'SF Mono', ui-monospace, Menlo, monospace;
+  --text-xs: 11px;
+  --text-sm: 12px;
+  --text-md: 13px;
+  --text-lg: 14px;
+  --text-xl: 16px;
+
+  --ease: cubic-bezier(0.2, 0, 0, 1);
+  --dur: 140ms;
+
+  /* ---- 语义令牌：light-dark(浅色, 深色) ---- */
+  --bg-app: light-dark(#faf9f7, #171716);
+  --bg-side: light-dark(#f5f4f0, #121211);
+  --bg-card: light-dark(#ffffff, #1d1d1b);
+  --bg-elev: light-dark(#ffffff, #232321);
+  --bg-input: light-dark(#ffffff, #1d1d1b);
+  --bg-sunken: light-dark(#f1efea, #141413);
+  --bg-hover: light-dark(rgba(40, 34, 24, 0.05), rgba(255, 248, 235, 0.055));
+  --bg-active: light-dark(rgba(40, 34, 24, 0.085), rgba(255, 248, 235, 0.09));
+  --border: light-dark(rgba(40, 34, 24, 0.1), rgba(255, 248, 235, 0.085));
+  --border-strong: light-dark(rgba(40, 34, 24, 0.17), rgba(255, 248, 235, 0.15));
+  --text: light-dark(#1c1b19, #ecebe6);
+  --text-2: light-dark(#6b6760, #a3a099);
+  --text-3: light-dark(#9c978e, #6f6c66);
+
+  --accent: light-dark(var(--iris-600), var(--iris-500));
+  --accent-hover: light-dark(var(--iris-700), var(--iris-400));
+  --accent-soft: light-dark(rgba(106, 92, 240, 0.1), rgba(132, 120, 255, 0.15));
+  --accent-ring: light-dark(rgba(106, 92, 240, 0.32), rgba(132, 120, 255, 0.4));
+  --accent-text: light-dark(var(--iris-700), var(--iris-400));
+  --on-accent: #ffffff;
+
+  --ok: light-dark(#2b9358, #4cc47e);
+  --ok-soft: light-dark(rgba(43, 147, 88, 0.1), rgba(76, 196, 126, 0.13));
+  --warn: light-dark(#b7700b, #e3a645);
+  --warn-soft: light-dark(rgba(204, 133, 20, 0.12), rgba(227, 166, 69, 0.13));
+  --danger: light-dark(#cf3f33, #f06b5e);
+  --danger-soft: light-dark(rgba(207, 63, 51, 0.09), rgba(240, 107, 94, 0.13));
+
+  --shadow-sm: 0 1px 2px light-dark(rgba(40, 34, 24, 0.06), rgba(0, 0, 0, 0.3));
+  --shadow-md: 0 2px 6px light-dark(rgba(40, 34, 24, 0.05), rgba(0, 0, 0, 0.25)),
+    0 8px 24px light-dark(rgba(40, 34, 24, 0.07), rgba(0, 0, 0, 0.3));
+  --shadow-lg: 0 4px 12px light-dark(rgba(40, 34, 24, 0.06), rgba(0, 0, 0, 0.3)),
+    0 18px 48px light-dark(rgba(40, 34, 24, 0.12), rgba(0, 0, 0, 0.45));
+
+  --canvas-bg: light-dark(#faf9f7, #171716);
+  --canvas-dot: light-dark(rgba(40, 34, 24, 0.16), rgba(255, 248, 235, 0.1));
+  --edge: light-dark(#b9b4aa, #5c5a55);
+  --scrollbar: light-dark(rgba(40, 34, 24, 0.16), rgba(255, 248, 235, 0.14));
+}
+
+/* 局部固定主题 */
+.theme-light { color-scheme: light; }
+.theme-dark { color-scheme: dark; }

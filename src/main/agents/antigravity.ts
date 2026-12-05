@@ -33,9 +33,8 @@ interface Endpoint {
  * Antigravity 只把地址和 token 注入它自己启动的进程（ANTIGRAVITY_LS_ADDRESS / ANTIGRAVITY_CSRF_TOKEN），
  * 外部程序需要从运行时生成的发现文件 ~/.gemini/antigravity/daemon/hub_<port>.json 读取。
  *
- * ⚠️ 待验证：发现文件的字段名尚未亲眼确认（二进制中出现 httpPort / csrfToken / address），
- * 下面做了宽松解析；解析失败时错误信息会列出文件中的字段，便于修正。
- * 已知限制：ConversationService 不提供读取对话正文的方法，节点产出取自 state.summary。
+ * 发现文件实际字段：pid / httpsPort / httpPort / lsVersion / csrfToken（已确认）。
+ * 对话正文通过 LanguageServerService/GetCascadeTrajectorySteps 读取（PLANNER_RESPONSE 即 Gemini 的回复）。
  */
 export class AntigravityAdapter implements AgentAdapter {
   readonly id = 'antigravity' as const;
@@ -55,7 +54,11 @@ export class AntigravityAdapter implements AgentAdapter {
     const ep = discover();
     if ('error' in ep) throw new Error(ep.error);
 
-    const prompt = collaborationPreamble(this.id) + `工作目录：${task.cwd}\n` + task.prompt;
+    // Antigravity 外部创建的对话不属于任何项目：文件需要用绝对路径写入工作目录（已验证可行）
+    const prompt =
+      collaborationPreamble(this.id) +
+      `工作目录：${task.cwd}\n所有文件都用绝对路径读写在该目录下（例如 ${task.cwd}/web/index.html），不要写到其他位置。\n\n` +
+      task.prompt;
 
     let conversationId = task.resumeSessionId;
     if (conversationId) {
@@ -79,11 +82,61 @@ export class AntigravityAdapter implements AgentAdapter {
     yield { kind: 'status', text: '已提交给 Antigravity，等待完成…' };
 
     const started = Date.now();
+    let seenSteps = 0;
+    let lastReply = '';
     let lastState = '';
     let sawRunning = false;
     let idlePolls = 0;
+    let answeredStep = -1;
+    let notifiedStep = -1;
     while (Date.now() - started < TIMEOUT_MS) {
       await sleep(POLL_MS, ctx.signal);
+      // 读取新完成的步骤：回复作为文本、其余步骤作为工具调用展示
+      const steps = await stepsOf(conversationId);
+      for (; seenSteps < steps.length; seenSteps++) {
+        const st = steps[seenSteps];
+        if (st.status !== 'CORTEX_STEP_STATUS_DONE') break;
+        const reply = (st.plannerResponse?.modifiedResponse || st.plannerResponse?.response || '').trim();
+        if (st.type === 'CORTEX_STEP_TYPE_PLANNER_RESPONSE') {
+          if (reply) {
+            lastReply = reply;
+            yield { kind: 'text', text: reply };
+          }
+          for (const tc of st.plannerResponse?.toolCalls ?? []) {
+            yield { kind: 'tool', name: tc.name ?? 'tool', detail: toolDetail(tc.argumentsJson) };
+          }
+        }
+      }
+      // Antigravity 在等待用户批准（如写入项目外的文件）：转成本应用的权限卡片，由用户决定
+      const waiting = steps.findIndex((st) => st.status === 'CORTEX_STEP_STATUS_WAITING');
+      if (waiting >= 0 && waiting !== answeredStep) {
+        const st = steps[waiting];
+        const perm = st.requestedInteraction?.permission;
+        const info = st.metadata?.sourceTrajectoryStepInfo;
+        if (perm && info?.trajectoryId && ctx.requestPermission) {
+          answeredStep = waiting;
+          const tool = st.metadata?.toolCall?.name ?? perm.resource?.action ?? 'permission';
+          yield { kind: 'status', text: `Gemini 请求权限：${perm.actionDescription ?? tool}` };
+          const allow = await ctx.requestPermission(tool, {
+            file_path: perm.resource?.target ?? perm.actionDescription ?? tool,
+          });
+          // 语言服务版本的请求字段是 cascadeId（远程代理版本是 conversationId，多余字段会被忽略）
+          await languageServerCall('HandleCascadeUserInteraction', {
+            cascadeId: conversationId,
+            conversationId,
+            interaction: {
+              trajectoryId: info.trajectoryId,
+              stepIndex: info.stepIndex ?? waiting,
+              permission: { allow, scope: 'PERMISSION_SCOPE_ONCE' },
+            },
+          });
+          yield { kind: 'status', text: allow ? '已批准，Gemini 继续执行' : '已拒绝该操作' };
+          continue;
+        } else if (waiting !== notifiedStep) {
+          notifiedStep = waiting;
+          yield { kind: 'status', text: 'Gemini 正在等待确认，请在 Antigravity 中处理' };
+        }
+      }
       const conv = await call<Conversation>(ep, 'GetConversation', { conversationId }, ctx.signal);
       const state = conv.state?.runState ?? 'UNKNOWN';
       if (state !== lastState) {
@@ -97,9 +150,16 @@ export class AntigravityAdapter implements AgentAdapter {
         idlePolls++;
         // 见过运行态后回到空闲 = 完成；若一直没捕捉到运行态（任务极快），连续空闲 2 次也视为完成
         if (sawRunning || idlePolls >= 2) {
-          const summary = conv.state?.summary?.trim() || '（Antigravity 未提供摘要，请在 Antigravity 中查看完整对话）';
-          yield { kind: 'text', text: summary };
-          yield { kind: 'done', output: summary, sessionId: conversationId };
+          // 再读一次，避免漏掉最后一步
+          for (const st of (await stepsOf(conversationId)).slice(seenSteps)) {
+            const reply = (st.plannerResponse?.modifiedResponse || st.plannerResponse?.response || '').trim();
+            if (st.type === 'CORTEX_STEP_TYPE_PLANNER_RESPONSE' && reply) {
+              lastReply = reply;
+              yield { kind: 'text', text: reply };
+            }
+          }
+          const output = lastReply || '（Gemini 没有给出文字回复，请在 Antigravity 中查看完整对话）';
+          yield { kind: 'done', output, sessionId: conversationId };
           return;
         }
       }
@@ -113,6 +173,46 @@ interface Conversation {
   state?: { summary?: string; runState?: string; updateTime?: string };
 }
 
+interface Step {
+  type: string;
+  status: string;
+  plannerResponse?: {
+    response?: string;
+    modifiedResponse?: string;
+    toolCalls?: { name?: string; argumentsJson?: string }[];
+  };
+  metadata?: {
+    toolCall?: { name?: string };
+    sourceTrajectoryStepInfo?: { trajectoryId?: string; stepIndex?: number };
+  };
+  /** 等待用户确认时的请求，回复走 LanguageServerService/HandleCascadeUserInteraction */
+  requestedInteraction?: {
+    permission?: { resource?: { action?: string; target?: string }; actionDescription?: string };
+  };
+}
+
+/** 对话的步骤（即完整记录）：LanguageServerService/GetCascadeTrajectorySteps */
+async function stepsOf(conversationId: string): Promise<Step[]> {
+  try {
+    return (await languageServerCall<{ steps?: Step[] }>('GetCascadeTrajectorySteps', { cascadeId: conversationId })).steps ?? [];
+  } catch {
+    return [];
+  }
+}
+
+/** 工具参数摘要：优先展示路径 / 命令 */
+function toolDetail(json?: string): string | undefined {
+  if (!json) return undefined;
+  try {
+    const a = JSON.parse(json) as Record<string, unknown>;
+    const key = Object.keys(a).find((k) => /path|command|commandline|query|url/i.test(k));
+    const v = String(key ? a[key] : json);
+    return v.length > 160 ? v.slice(0, 160) + '…' : v;
+  } catch {
+    return json.slice(0, 160);
+  }
+}
+
 const STATE_LABEL: Record<string, string> = {
   RUN_STATE_IDLE: '空闲',
   RUN_STATE_RUNNING: '运行中',
@@ -120,7 +220,7 @@ const STATE_LABEL: Record<string, string> = {
 };
 
 /** 读取最新的 daemon/hub_<port>.json，解析出语言服务地址与 CSRF token */
-function discover(): Endpoint | { error: string } {
+export function discover(): Endpoint | { error: string } {
   const files = existsSync(DAEMON_DIR)
     ? readdirSync(DAEMON_DIR)
         .filter((f) => /^hub_\d+\.json$/.test(f))
@@ -193,6 +293,26 @@ async function call<T>(ep: Endpoint, method: string, body: unknown, signal: Abor
   }
   const text = await res.text();
   if (!res.ok) throw new Error(`Antigravity ${method} 失败（HTTP ${res.status}）：${text.slice(0, 500)}`);
+  return JSON.parse(text) as T;
+}
+
+/** 调用语言服务的 LanguageServerService（只读查询，如模型列表） */
+export async function languageServerCall<T>(method: string, body: unknown = {}): Promise<T> {
+  const ep = discover();
+  if ('error' in ep) throw new Error(ep.error);
+  const res = await fetch(`http://${ep.address}/exa.language_server_pb.LanguageServerService/${method}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Connect-Protocol-Version': '1',
+      'x-antigravity-csrf-token': ep.csrfToken,
+      'x-codeium-csrf-token': ep.csrfToken,
+    },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(10000),
+  });
+  const text = await res.text();
+  if (!res.ok) throw new Error(`Antigravity ${method} 失败（HTTP ${res.status}）：${text.slice(0, 300)}`);
   return JSON.parse(text) as T;
 }
 

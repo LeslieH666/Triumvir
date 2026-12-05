@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { AGENT_LABELS, type AgentId } from '@shared/types';
-import { modelLabel, refreshModels, setAgentModel, useAgentStore } from '../agentStore';
+import { currentEffort, currentModel, modelLabel, refreshModels, setAgentModel, useAgentStore } from '../agentStore';
+import { Button, Icon, Menu, MenuLabel } from '../ui';
 import { AgentAvatar } from './AgentAvatar';
 
 const ORDER: AgentId[] = ['claude', 'codex', 'antigravity'];
@@ -22,7 +23,7 @@ export function ModelPicker(): React.JSX.Element {
   }, [open]);
 
   return (
-    <div className="model-picker" ref={wrap}>
+    <div className="menu-anchor" ref={wrap}>
       <button className="model-picker-btn" title="切换各 Agent 的模型" onClick={() => setOpen(!open)}>
         {ORDER.map((a) => (
           <span key={a} className="model-pill">
@@ -30,21 +31,24 @@ export function ModelPicker(): React.JSX.Element {
             {modelLabel(store, a)}
           </span>
         ))}
-        <span className="chip-caret">⌄</span>
+        <Icon name="chevron" size={12} className="ui-chip-caret" />
       </button>
       {open && (
-        <div className="model-menu">
-          <div className="model-menu-head">
-            <span>模型</span>
-            <button className="link" onClick={() => void refreshModels()}>
-              刷新列表
-            </button>
-          </div>
+        <Menu width={460}>
+          <MenuLabel
+            action={
+              <Button variant="link" onClick={() => void refreshModels()}>
+                刷新列表
+              </Button>
+            }
+          >
+            模型
+          </MenuLabel>
           {ORDER.map((a) => (
             <ModelRow key={a} agent={a} />
           ))}
-          <div className="muted small model-menu-note">新的任务和后续消息使用所选模型；进行中的任务不受影响。</div>
-        </div>
+          <div className="model-menu-note">左侧选模型，右侧选思考强度。新的任务和后续消息生效，进行中的任务不受影响。</div>
+        </Menu>
       )}
     </div>
   );
@@ -53,10 +57,19 @@ export function ModelPicker(): React.JSX.Element {
 export function ModelRow({ agent, compact }: { agent: AgentId; compact?: boolean }): React.JSX.Element {
   const store = useAgentStore();
   const options = store.models?.[agent];
-  const value = store.settings[agent] ?? '';
-  const current = options?.find((m) => m.value === value);
-  const select = (
-    <select value={value} disabled={!options} onChange={(e) => void setAgentModel(agent, e.target.value)}>
+  const choice = store.settings[agent] ?? {};
+  const value = choice.model ?? '';
+  const current = currentModel(store, agent);
+  const effort = currentEffort(store, agent);
+
+  const modelSelect = (
+    <select
+      className="model-select"
+      value={value}
+      disabled={!options}
+      // 换模型时清空思考强度，改用新模型的默认值
+      onChange={(e) => void setAgentModel(agent, { model: e.target.value })}
+    >
       {!options && <option value={value}>加载中…</option>}
       {options?.map((m) => (
         <option key={m.value} value={m.value}>
@@ -66,12 +79,34 @@ export function ModelRow({ agent, compact }: { agent: AgentId; compact?: boolean
       {options && value && !current && <option value={value}>{value}</option>}
     </select>
   );
+  const effortSelect = current?.efforts?.length ? (
+    <select
+      className="effort-select"
+      title="思考强度"
+      value={choice.effort && current.efforts.some((e) => e.value === choice.effort) ? choice.effort : ''}
+      onChange={(e) => void setAgentModel(agent, { model: value, effort: e.target.value || undefined })}
+    >
+      <option value="">
+        默认{effort ? `（${current.efforts.find((e) => e.value === effort)?.label ?? effort}）` : ''}
+      </option>
+      {current.efforts.map((e) => (
+        <option key={e.value} value={e.value}>
+          {e.label}
+        </option>
+      ))}
+    </select>
+  ) : (
+    <select className="effort-select" disabled title="该模型不支持调节思考强度">
+      <option>—</option>
+    </select>
+  );
+
   if (compact) {
     return (
-      <label className="model-row compact" title={current?.description}>
-        <span className="muted small">模型</span>
-        {select}
-      </label>
+      <div className="model-row compact" title={current?.description}>
+        {modelSelect}
+        {effortSelect}
+      </div>
     );
   }
   return (
@@ -83,7 +118,10 @@ export function ModelRow({ agent, compact }: { agent: AgentId; compact?: boolean
         </div>
         <div className="muted small model-row-desc">{current?.description ?? ''}</div>
       </div>
-      {select}
+      <div className="model-row-selects">
+        {modelSelect}
+        {effortSelect}
+      </div>
     </div>
   );
 }

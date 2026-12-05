@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { ActionCard, Button, Icon } from '../ui';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { AgentAvatar } from './AgentAvatar';
@@ -215,46 +216,54 @@ function ChatItem({
       );
     case 'human':
       return (
-        <div className="approval-card">
-          <div>👤 等待你确认：{node?.title}</div>
+        <ActionCard icon="hand" title={<>等待你确认：{node?.title}</>}>
           {state === 'waiting' && canApprove ? (
-            <div className="approval-actions">
-              <button className="primary" onClick={() => onApprove(item.nodeId, true)}>
+            <>
+              <Button size="sm" variant="primary" onClick={() => onApprove(item.nodeId, true)}>
                 批准，继续
-              </button>
-              <button className="danger" onClick={() => onApprove(item.nodeId, false)}>
+              </Button>
+              <Button size="sm" variant="danger" onClick={() => onApprove(item.nodeId, false)}>
                 驳回
-              </button>
-            </div>
-          ) : (
-            <div className="muted small">
-              {state === 'done' ? '✔ 已批准' : state === 'failed' ? '✖ 已驳回' : state === 'waiting' ? '等待中（运行已结束）' : ''}
-            </div>
-          )}
-        </div>
+              </Button>
+            </>
+          ) : state === 'done' ? (
+            '✓ 已批准'
+          ) : state === 'failed' ? (
+            '✕ 已驳回'
+          ) : state === 'waiting' ? (
+            '未处理（运行已结束）'
+          ) : null}
+        </ActionCard>
       );
     case 'permission':
       return (
-        <div className="permission-card">
-          <div className="permission-head">
-            🔐 {agentName} 请求执行 <code>{item.tool}</code>
-          </div>
-          <pre className="permission-detail">{item.detail}</pre>
+        <ActionCard
+          tone="warn"
+          icon="shield"
+          title={
+            <>
+              {agentName} 请求执行 <code>{item.tool}</code>
+            </>
+          }
+          detail={item.detail}
+        >
           {item.result === undefined && busy ? (
-            <div className="approval-actions">
-              <button className="primary" onClick={() => onPermission(item.requestId, true)}>
+            <>
+              <Button size="sm" variant="primary" onClick={() => onPermission(item.requestId, true)}>
                 允许
-              </button>
-              <button className="danger" onClick={() => onPermission(item.requestId, false)}>
+              </Button>
+              <Button size="sm" variant="danger" onClick={() => onPermission(item.requestId, false)}>
                 拒绝
-              </button>
-            </div>
+              </Button>
+            </>
+          ) : item.result === true ? (
+            '✓ 已允许'
+          ) : item.result === false ? (
+            '✕ 已拒绝'
           ) : (
-            <div className="muted small">
-              {item.result === true ? '✔ 已允许' : item.result === false ? '✖ 已拒绝' : '未处理（运行已结束）'}
-            </div>
+            '未处理（运行已结束）'
           )}
-        </div>
+        </ActionCard>
       );
     case 'text':
       return (
@@ -270,7 +279,7 @@ function ChatItem({
       return (
         <details className="tools">
           <summary>
-            🔧 使用了 {item.tools.length} 个工具
+            <Icon name="wrench" size={12} /> 使用了 {item.tools.length} 个工具
             <span className="muted"> · {item.tools[item.tools.length - 1].name}</span>
           </summary>
           {item.tools.map((t, i) => (
@@ -285,7 +294,9 @@ function ChatItem({
     case 'error':
       return (
         <div className="msg-row">
-          <div className="bubble error">⚠️ {item.text}</div>
+          <div className="bubble error">
+            <Icon name="alert" size={14} /> {item.text}
+          </div>
         </div>
       );
     case 'node-end':
@@ -309,9 +320,9 @@ function Collapsible({ text }: { text: string }): React.JSX.Element {
         <ReactMarkdown remarkPlugins={[remarkGfm]}>{text}</ReactMarkdown>
       </div>
       {long && (
-        <button className="link" onClick={() => setOpen(!open)}>
+        <Button variant="link" onClick={() => setOpen(!open)}>
           {open ? '收起' : '展开全部'}
-        </button>
+        </Button>
       )}
     </div>
   );

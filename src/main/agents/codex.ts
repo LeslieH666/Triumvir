@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { Codex } from '@openai/codex-sdk';
+import { Codex, type ThreadOptions } from '@openai/codex-sdk';
 import type { AgentEvent, AgentHealth, TaskSpec } from '@shared/types';
 import { collaborationPreamble, type AgentAdapter, type RunContext } from './types';
 
@@ -33,6 +33,7 @@ export class CodexAdapter implements AgentAdapter {
       workingDirectory: task.cwd,
       skipGitRepoCheck: true,
       model: task.model,
+      modelReasoningEffort: task.effort as ThreadOptions['modelReasoningEffort'],
       sandboxMode: 'workspace-write' as const,
       approvalPolicy: 'never' as const,
     };
@@ -64,10 +65,8 @@ export class CodexAdapter implements AgentAdapter {
           } else if (item.type === 'mcp_tool_call') {
             yield { kind: 'tool', name: `${item.server}.${item.tool}` };
           } else if (item.type === 'error') {
-            // Codex 把配置提示（如启用了实验特性）也作为 error item 发出，这类不影响执行，降级为状态
-            if (/^Under-development features enabled/i.test(item.message)) {
-              yield { kind: 'status', text: `Codex 提示：${item.message}` };
-            } else {
+            // Codex 把配置提示（如启用了实验特性）也作为 error item 发出，不影响执行，直接忽略
+            if (!/^Under-development features enabled/i.test(item.message)) {
               yield { kind: 'error', text: item.message };
             }
           }

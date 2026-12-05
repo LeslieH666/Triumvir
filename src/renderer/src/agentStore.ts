@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react';
-import type { AgentId, AgentModels, ModelSettings } from '@shared/types';
+import type { AgentId, AgentModels, ModelChoice, ModelOption, ModelSettings } from '@shared/types';
 
 /** 头像、可选模型、模型选择：全局共享，首次使用时从主进程加载 */
 interface State {
@@ -35,16 +35,33 @@ export function useAgentStore(): State {
   return useSyncExternalStore(subscribe, () => state);
 }
 
-export async function setAgentModel(agent: AgentId, model: string): Promise<void> {
-  set({ settings: await window.hub.setModel(agent, model) });
+export async function setAgentModel(agent: AgentId, choice: ModelChoice): Promise<void> {
+  set({ settings: await window.hub.setModel(agent, choice) });
 }
 
 export async function refreshModels(): Promise<void> {
   set({ models: await window.hub.agentModels(true) });
 }
 
-/** 当前选择的模型的显示名（未选择时显示“默认”） */
+/** 当前选择的模型选项（未选择时为“默认”项） */
+export function currentModel(s: State, agent: AgentId): ModelOption | undefined {
+  const v = s.settings[agent]?.model ?? '';
+  return s.models?.[agent].find((m) => m.value === v);
+}
+
+/** 当前生效的思考强度（未选择时用模型默认值） */
+export function currentEffort(s: State, agent: AgentId): string | undefined {
+  const opt = currentModel(s, agent);
+  if (!opt?.efforts?.length) return undefined;
+  const v = s.settings[agent]?.effort;
+  return opt.efforts.some((e) => e.value === v) ? v : opt.defaultEffort;
+}
+
+/** 输入框中显示的简短名称，如“Opus 5.5 · 高” */
 export function modelLabel(s: State, agent: AgentId): string {
-  const v = s.settings[agent] ?? '';
-  return s.models?.[agent].find((m) => m.value === v)?.label ?? (v || '默认');
+  const opt = currentModel(s, agent);
+  const name = opt?.label ?? (s.settings[agent]?.model || '默认');
+  const eff = currentEffort(s, agent);
+  const effLabel = eff ? opt?.efforts?.find((e) => e.value === eff)?.label : undefined;
+  return effLabel && s.settings[agent]?.effort ? `${name} · ${effLabel}` : name;
 }

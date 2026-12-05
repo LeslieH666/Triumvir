@@ -1,12 +1,12 @@
-import { app, BrowserWindow, dialog, ipcMain } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, nativeTheme } from 'electron';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import type { AgentId, Workflow } from '@shared/types';
+import type { AgentId, ModelChoice, ThemeMode, Workflow } from '@shared/types';
 import { agentIcons } from './agents/icons';
-import { listModels } from './agents/models';
+import { listModels, resolveModel } from './agents/models';
 import { adapters } from './agents/registry';
-import { ContextStore } from './context/store';
+import { ContextHub } from './context/store';
 import { startMcpServer } from './mcp/server';
 import { RunStore } from './runs/store';
 import { SettingsStore } from './settings';
@@ -30,22 +30,25 @@ async function bootstrap(): Promise<void> {
   mkdirSync(workflowsDir(), { recursive: true });
   mkdirSync(defaultWorkspace, { recursive: true });
 
-  const store = new ContextStore(join(dataDir(), 'context.json'));
-  store.on('change', (list) => send('context:changed', list));
+  const contexts = new ContextHub(join(dataDir(), 'context.json'), join(dataDir(), 'context'));
+  contexts.on('change', (scope, list) => send('context:changed', { scope, list }));
+  const store = contexts.scope();
 
-  const { url } = await startMcpServer(store, MCP_PORT);
+  const { url } = await startMcpServer(contexts, MCP_PORT);
   mcpUrl = url;
 
   const runs = new RunStore(join(dataDir(), 'runs'));
   runs.on('change', (list) => send('runs:changed', list));
 
   const settings = new SettingsStore(join(dataDir(), 'settings.json'));
+  // 外观由 nativeTheme 决定：界面 CSS 跟随 prefers-color-scheme，原生控件与窗口背景也随之切换
+  nativeTheme.themeSource = settings.theme();
 
   const engine = new WorkflowEngine(
     store,
     () => mcpUrl,
     (runId) => runs.chatInfo(runId),
-    (agent) => settings.model(agent),
+    (agent) => resolveModel(agent, settings.choice(agent)),
   );
   engine.on('event', (ev) => {
     runs.record(ev); // 先落盘，再推送给界面
@@ -57,10 +60,16 @@ async function bootstrap(): Promise<void> {
   ipcMain.handle('agents:icons', () => agentIcons());
   ipcMain.handle('agents:models', (_e, refresh?: boolean) => listModels(!!refresh));
   ipcMain.handle('settings:models', () => settings.models());
-  ipcMain.handle('settings:setModel', (_e, agent: AgentId, model: string) => settings.setModel(agent, model));
+  ipcMain.handle('settings:setModel', (_e, agent: AgentId, choice: ModelChoice) => settings.setModel(agent, choice));
+  ipcMain.handle('settings:theme', () => settings.theme());
+  ipcMain.handle('settings:setTheme', (_e, mode: ThemeMode) => {
+    if (!['system', 'light', 'dark'].includes(mode)) throw new Error(`未知外观：${mode}`);
+    nativeTheme.themeSource = mode;
+    return settings.setTheme(mode);
+  });
 
   // ---- 共享上下文 ----
-  ipcMain.handle('context:list', () => store.list());
+  ipcMain.handle('context:list', (_e, scope?: string) => contexts.scope(scope).list());
   ipcMain.handle('context:set', (_e, key: string, value: string) => store.set(key, value, 'user'));
   ipcMain.handle('context:delete', (_e, key: string) => store.delete(key));
 
@@ -89,6 +98,7 @@ async function bootstrap(): Promise<void> {
   ipcMain.handle('runs:delete', (_e, runId: string) => {
     if (engine.isBusy(runId)) throw new Error('运行中的任务不能删除，请先停止');
     runs.delete(runId);
+    contexts.drop(runId);
   });
   ipcMain.handle('runs:followUp', (_e, runId: string, nodeId: string, text: string) => {
     const info = runs.nodeSession(runId, nodeId);
@@ -117,6 +127,8 @@ function createWindow(): void {
     height: 900,
     title: 'Agent Hub',
     titleBarStyle: 'hiddenInset',
+    trafficLightPosition: { x: 16, y: 17 },
+    backgroundColor: nativeTheme.shouldUseDarkColors ? '#161719' : '#f7f7f5',
     webPreferences: {
       preload: join(import.meta.dirname, '../preload/index.mjs'),
       sandbox: false, // ESM preload 需要关闭 sandbox

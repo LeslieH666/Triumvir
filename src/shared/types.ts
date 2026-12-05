@@ -34,21 +34,38 @@ export interface TaskSpec {
   resumeSessionId?: string;
   /** 使用的模型；未指定时跟随各家自己的默认设置 */
   model?: string;
+  /** 思考强度（low / medium / high …）；未指定时用模型默认值 */
+  effort?: string;
 }
 
 // ---------- 模型 ----------
+
+export interface EffortOption {
+  value: string;
+  label: string;
+  /** 部分 Agent（Antigravity）的思考强度体现在模型 ID 上 */
+  modelId?: string;
+}
 
 export interface ModelOption {
   value: string;
   label: string;
   description?: string;
+  /** 可选的思考强度；为空表示该模型不支持调节 */
+  efforts?: EffortOption[];
+  defaultEffort?: string;
 }
 
 /** 每个 Agent 可选的模型（value 为空串表示跟随该 Agent 自己的默认设置） */
 export type AgentModels = Record<AgentId, ModelOption[]>;
 
-/** 用户为每个 Agent 选择的模型 */
-export type ModelSettings = Partial<Record<AgentId, string>>;
+export interface ModelChoice {
+  model?: string;
+  effort?: string;
+}
+
+/** 用户为每个 Agent 选择的模型与思考强度 */
+export type ModelSettings = Partial<Record<AgentId, ModelChoice>>;
 
 // ---------- 工作流 ----------
 
@@ -83,7 +100,10 @@ export interface Workflow {
   edges: WorkflowEdge[];
 }
 
-export type NodeRunState = 'pending' | 'running' | 'waiting' | 'done' | 'failed' | 'skipped';
+/** 外观：跟随系统 / 浅色 / 深色 */
+export type ThemeMode = 'system' | 'light' | 'dark';
+
+export type NodeRunState = 'pending' | 'running' | 'waiting' | 'done' | 'failed' | 'skipped' | 'interrupted';
 
 export type RunKind = 'workflow' | 'chat';
 

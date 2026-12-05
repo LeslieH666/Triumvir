@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Chip, Menu, MenuItem, MenuLabel, MenuSeparator, RoundButton } from '../ui';
 
 export interface ComposerTarget {
   id: string;
@@ -65,41 +66,39 @@ export function Composer(props: Props): React.JSX.Element {
   return (
     <div className={`composer-card ${busy ? 'is-busy' : ''}`}>
       <div className="composer-chips">
-        <span className="chip static" title="Agent 在本机运行">
-          <span className="chip-icon">🖥</span> 此计算机
-        </span>
-        <div className="chip-menu-wrap" ref={menu}>
-          <button
-            className={`chip ${workspaceLocked ? 'static' : ''}`}
+        <Chip icon="monitor" readOnly title="Agent 在本机运行">
+          此计算机
+        </Chip>
+        <div className="menu-anchor" ref={menu}>
+          <Chip
+            icon="folder"
+            caret={!workspaceLocked}
             title={workspace}
             disabled={workspaceLocked}
             onClick={() => setMenuOpen(!menuOpen)}
           >
-            <span className="chip-icon">📁</span> {baseName(workspace)}
-            {!workspaceLocked && <span className="chip-caret">⌄</span>}
-          </button>
+            {baseName(workspace)}
+          </Chip>
           {menuOpen && (
-            <div className="chip-menu">
-              <div className="chip-menu-label">选择项目</div>
+            <Menu width={340}>
+              <MenuLabel>选择项目</MenuLabel>
               {props.recentWorkspaces.map((w) => (
-                <button
+                <MenuItem
                   key={w}
-                  className={`chip-menu-item ${w === workspace ? 'on' : ''}`}
+                  icon="folder"
+                  hint={w}
                   title={w}
+                  checked={w === workspace}
                   onClick={() => (props.onWorkspaceChange?.(w), setMenuOpen(false))}
                 >
-                  <span className="chip-icon">📁</span>
-                  <span className="chip-menu-name">{baseName(w)}</span>
-                  <span className="chip-menu-path"><bdi>{w}</bdi></span>
-                  {w === workspace && <span className="chip-check">✓</span>}
-                </button>
+                  {baseName(w)}
+                </MenuItem>
               ))}
-              <div className="chip-menu-sep" />
-              <button className="chip-menu-item" onClick={() => (props.onPickWorkspace?.(), setMenuOpen(false))}>
-                <span className="chip-icon">＋</span>
-                <span className="chip-menu-name">打开其他文件夹…</span>
-              </button>
-            </div>
+              <MenuSeparator />
+              <MenuItem icon="plus" onClick={() => (props.onPickWorkspace?.(), setMenuOpen(false))}>
+                打开其他文件夹…
+              </MenuItem>
+            </Menu>
           )}
         </div>
       </div>
@@ -138,13 +137,9 @@ export function Composer(props: Props): React.JSX.Element {
           )}
           <div className="composer-spacer" />
           {busy && props.onStop ? (
-            <button className="send-btn stop" title="停止" onClick={props.onStop}>
-              ■
-            </button>
+            <RoundButton icon="stop" tone="stop" label="停止" onClick={props.onStop} />
           ) : (
-            <button className="send-btn" title="发送（Enter）" disabled={!canSend} onClick={send}>
-              ↑
-            </button>
+            <RoundButton icon="arrowUp" label="发送（Enter）" disabled={!canSend} onClick={send} />
           )}
         </div>
       </div>

@@ -6,26 +6,33 @@ import {
   MiniMap,
   ReactFlow,
   useEdgesState,
+  useNodesInitialized,
   useNodesState,
+  useReactFlow,
   type Connection,
   type Edge,
   type Node,
 } from '@xyflow/react';
-import { AGENT_LABELS, type AgentId, type NodeRunState, type RunEvent, type RunSummary, type Workflow, type WorkflowNodeData } from '@shared/types';
+import { AGENT_LABELS, type AgentId, type NodeRunState, type RunEvent, type RunKind, type RunSummary, type Workflow, type WorkflowNodeData } from '@shared/types';
 import { AgentAvatar } from './components/AgentAvatar';
 import { AgentPanel } from './components/AgentPanel';
 import { ChatView, type ChatNodeInfo } from './components/ChatView';
+import { baseName } from './components/Composer';
 import { ContextPanel } from './components/ContextPanel';
 import { FlowNode, type FlowNodeData } from './components/FlowNode';
 import { HistorySidebar } from './components/HistorySidebar';
+import { ActionCard, Banner, Button, Chip, Icon, IconButton, Pill, RoundButton, Section, Segmented, StatusDot, nodeTone, runTone } from './ui';
+import { ThemePanel, ThemeToggle } from './components/ThemeSwitch';
 import { Inspector } from './components/Inspector';
 import { RunLog } from './components/RunLog';
+import { Gallery } from './ui/Gallery';
 
 type RFNode = Node<FlowNodeData>;
 type LeftTab = 'history' | 'resources';
-type RightMode = 'panel' | 'chat';
-type MainView = 'chat' | 'canvas';
+type MainView = 'chat' | 'canvas' | 'library';
 const nodeTypes = { agent: FlowNode, human: FlowNode };
+/** 适配视图时四周留白（像素）：顶部让出查看提示，底部让出操作坞 */
+const FIT = { padding: { top: 72, right: 56, bottom: 150, left: 56 }, maxZoom: 1.05 };
 
 function usePersisted<T extends string | boolean>(key: string, initial: T): [T, (v: T) => void] {
   const [v, setV] = useState<T>(() => {
@@ -46,7 +53,6 @@ export function App(): React.JSX.Element {
   // ---- 布局 ----
   const [leftTab, setLeftTab] = usePersisted<LeftTab>('leftTab', 'history');
   const [leftCollapsed, setLeftCollapsed] = usePersisted<boolean>('leftCollapsed', false);
-  const [rightMode, setRightMode] = usePersisted<RightMode>('rightMode', 'chat');
   // 主区域：对话（与 Claude 交流）或画布（编排工作流）
   const [mainView, setMainView] = usePersisted<MainView>('mainView', 'chat');
 
@@ -96,6 +102,7 @@ export function App(): React.JSX.Element {
     [],
   );
 
+  const summaryStatus = runs.find((r) => r.id === viewRunId)?.status;
   // 由事件流推导：节点运行状态、对话中的节点信息
   const { nodeStates, chatNodes } = useMemo(() => {
     const states: Record<string, NodeRunState> = {};
@@ -111,8 +118,11 @@ export function App(): React.JSX.Element {
         info[ev.nodeId] = { ...info[ev.nodeId], sessionId: ev.event.sessionId };
       }
     }
+    // 运行已结束（如应用重启导致中断）时，仍停在运行/待确认的节点显示为已中断
+    const ended = summaryStatus !== undefined && summaryStatus !== 'running';
+    if (ended) for (const id in states) if (states[id] === 'running' || states[id] === 'waiting') states[id] = 'interrupted';
     return { nodeStates: states, chatNodes: info };
-  }, [viewEvents]);
+  }, [viewEvents, summaryStatus]);
 
   const viewSummary = runs.find((r) => r.id === viewRunId);
   const runActive = viewSummary?.status === 'running';
@@ -161,7 +171,6 @@ export function App(): React.JSX.Element {
       type === 'human' ? { title: '人工确认' } : { title: `${agent} 任务`, agent, prompt: '' };
     setNodes((ns) => [...ns, { id, type, position: { x: 120 + ns.length * 30, y: 80 + ns.length * 30 }, data }]);
     setSelectedId(id);
-    setRightMode('panel');
     setSaved(false);
   };
 
@@ -219,7 +228,6 @@ export function App(): React.JSX.Element {
       else {
         // 新对话：run-started 事件会自动把它设为当前查看的运行
         await window.hub.chatStart(chatWorkspace, text);
-        setRightMode('chat');
       }
     });
   };
@@ -243,8 +251,7 @@ export function App(): React.JSX.Element {
   const openRun = (id: string): void => {
     selectRun(id);
     const kind = runs.find((r) => r.id === id)?.kind;
-    if (kind === 'chat') setMainView('chat');
-    else setRightMode('chat');
+    setMainView(kind === 'chat' ? 'chat' : 'canvas');
   };
 
   const stop = (): void => {
@@ -284,85 +291,74 @@ export function App(): React.JSX.Element {
   };
 
   const permissionCards = pendingPermissions.map((p) => (
-    <div key={p.requestId} className="approval">
-      <div>
-        🔐 {titleOf(p.nodeId)} 请求执行 {p.tool}：{p.detail}
-      </div>
-      <button className="primary" onClick={() => respondPermission(p.requestId, true)}>
+    <ActionCard
+      key={p.requestId}
+      tone="warn"
+      icon="shield"
+      title={
+        <>
+          {titleOf(p.nodeId)} 请求执行 <code>{p.tool}</code>
+        </>
+      }
+      detail={p.detail}
+    >
+      <Button size="sm" variant="primary" onClick={() => respondPermission(p.requestId, true)}>
         允许
-      </button>
-      <button className="danger" onClick={() => respondPermission(p.requestId, false)}>
+      </Button>
+      <Button size="sm" variant="danger" onClick={() => respondPermission(p.requestId, false)}>
         拒绝
-      </button>
-    </div>
+      </Button>
+    </ActionCard>
   ));
 
   return (
     <div className={`app view-${mainView} ${leftCollapsed ? 'left-collapsed' : ''}`}>
       <header className="toolbar">
-        <button
-          className="icon toggle-left"
-          title={leftCollapsed ? '展开侧边栏' : '收起侧边栏'}
+        <IconButton
+          icon="sidebar"
+          label={leftCollapsed ? '展开侧边栏' : '收起侧边栏'}
           onClick={() => setLeftCollapsed(!leftCollapsed)}
-        >
-          ☰
-        </button>
-        <div className="segmented view-switch">
-          <button className={mainView === 'chat' ? 'on' : ''} onClick={() => setMainView('chat')}>
-            💬 对话
-          </button>
-          <button className={mainView === 'canvas' ? 'on' : ''} onClick={() => setMainView('canvas')}>
-            ◇ 画布
-          </button>
+        />
+        <Segmented<MainView>
+          value={mainView === 'library' ? null : mainView}
+          onChange={setMainView}
+          options={[
+            { value: 'chat', label: '对话', icon: 'chat' },
+            { value: 'canvas', label: '画布', icon: 'workflow' },
+          ]}
+        />
+        <div className="toolbar-title">
+          {mainView === 'library' ? (
+            <span className="toolbar-title-text">组件库</span>
+          ) : mainView === 'chat' ? (
+            <span className="toolbar-title-text">{viewSummary?.title ?? '新对话'}</span>
+          ) : (
+            <>
+              <input
+                className="wf-name"
+                value={wf.name}
+                title="工作流名称（点击修改）"
+                onChange={(e) => (setWf({ ...wf, name: e.target.value }), setSaved(false))}
+              />
+              <span className={`save-state ${saved ? 'saved' : 'dirty'}`}>{saved ? '已保存' : '未保存'}</span>
+            </>
+          )}
         </div>
-        {mainView === 'chat' ? (
-          <>
-            <div className="toolbar-title">{viewSummary?.title ?? '新对话'}</div>
-            <div className="spacer" />
-          </>
-        ) : (
-          <>
-            <input
-              className="wf-name"
-              value={wf.name}
-              onChange={(e) => (setWf({ ...wf, name: e.target.value }), setSaved(false))}
-            />
-            <button className="ghost" onClick={pickWorkspace} title="Agent 在此目录中工作">
-              📁 {wf.workspace}
-            </button>
-            <div className="spacer" />
-            <span className="palette-label">添加节点：</span>
-            <button onClick={() => addNode('agent', 'claude')}>+ Claude</button>
-            <button onClick={() => addNode('agent', 'codex')}>+ Codex</button>
-            <button onClick={() => addNode('agent', 'antigravity')}>+ Gemini</button>
-            <button onClick={() => addNode('human')}>+ 人工确认</button>
-            <div className="divider" />
-            <button onClick={save} disabled={saved}>
-              {saved ? '已保存' : '保存'}
-            </button>
-            {busy && viewRunId ? (
-              <button className="danger" onClick={stop}>
-                ■ 停止
-              </button>
-            ) : (
-              <button className="primary" onClick={run}>
-                ▶ 运行
-              </button>
-            )}
-          </>
-        )}
+        <div className="spacer" />
+        <ThemeToggle />
       </header>
 
       {!leftCollapsed && (
         <aside className="sidebar">
-          <div className="segmented">
-            <button className={leftTab === 'history' ? 'on' : ''} onClick={() => setLeftTab('history')}>
-              历史
-            </button>
-            <button className={leftTab === 'resources' ? 'on' : ''} onClick={() => setLeftTab('resources')}>
-              资源
-            </button>
-          </div>
+          <Segmented<LeftTab>
+            stretch
+            value={leftTab}
+            onChange={setLeftTab}
+            options={[
+              { value: 'history', label: '历史' },
+              { value: 'resources', label: '配置' },
+            ]}
+          />
           {leftTab === 'history' ? (
             <HistorySidebar
               runs={runs}
@@ -380,35 +376,36 @@ export function App(): React.JSX.Element {
           ) : (
             <>
               <AgentPanel />
-              <ContextPanel />
+              <ThemePanel />
+              <Section title="设计系统">
+                <Button variant="soft" icon="workflow" className="library-entry" onClick={() => setMainView('library')}>
+                  打开组件库
+                </Button>
+              </Section>
+              <ContextPanel
+                scope={viewRunId && viewKind === 'chat' ? viewRunId : 'global'}
+                label={viewRunId && viewKind === 'chat' ? '当前对话' : '工作流（全局）'}
+              />
             </>
           )}
         </aside>
       )}
 
-      {mainView === 'chat' ? (
+      {mainView === 'library' ? (
+        <main className="library-main">
+          <Gallery onClose={() => setMainView('chat')} />
+        </main>
+      ) : mainView === 'chat' ? (
         <main className="chat-main">
           {error && (
-            <div className="error-banner" onClick={() => setError(null)}>
-              ⚠️ {error}
-            </div>
+            <Banner className="floating-banner" onClose={() => setError(null)}>
+              {error}
+            </Banner>
           )}
           <ChatView {...chatProps} layout="main" />
         </main>
       ) : (
-        <main className="canvas">
-          {viewSummary && (
-            <div className="canvas-banner">
-              正在查看：{viewSummary.title}
-              {viewSummary.kind === 'chat' ? (
-                <span className="muted">（对话任务 · Claude 负责分工，画布不反映此任务）</span>
-              ) : (
-                viewSummary.workflowName !== wf.name && (
-                  <span className="muted">（来自工作流「{viewSummary.workflowName}」，节点状态仅对同名节点显示）</span>
-                )
-              )}
-            </div>
-          )}
+        <main className={`canvas ${selected ? 'has-inspector' : ''}`}>
           <ReactFlow
             nodes={viewNodes}
             edges={edges}
@@ -418,71 +415,125 @@ export function App(): React.JSX.Element {
             )}
             onEdgesChange={(c) => (onEdgesChange(c), setSaved(false))}
             onConnect={onConnect}
-            onNodeClick={(_, n) => (setSelectedId(n.id), setRightMode('panel'))}
+            onNodeClick={(_, n) => setSelectedId(n.id)}
             onPaneClick={() => setSelectedId(null)}
             fitView
+            fitViewOptions={FIT}
+            proOptions={{ hideAttribution: true }}
           >
-            <Background />
-            <Controls />
-            <MiniMap pannable zoomable />
+            <AutoFit />
+            <Background gap={20} size={1.2} />
+            <Controls position="bottom-left" showInteractive={false} fitViewOptions={FIT} />
+            {!selected && (
+              <MiniMap
+                position="top-right"
+                pannable
+                zoomable
+                style={{ width: 168, height: 104 }}
+                nodeBorderRadius={6}
+                nodeColor={(n) => (n.type === 'human' ? 'var(--accent)' : `var(--${(n.data as FlowNodeData).agent ?? 'claude'})`)}
+              />
+            )}
           </ReactFlow>
+
+          {/* 左上：正在查看的运行 */}
+          {viewSummary && (
+            <div className="canvas-header">
+              <StatusDot tone={runTone(viewSummary.status)} pulse={viewSummary.status === 'running'} />
+              <span className="canvas-header-title" title={viewSummary.title}>
+                {viewSummary.title}
+              </span>
+              <span className="canvas-header-note">
+                {viewSummary.kind === 'chat'
+                  ? '对话任务 · 由 Claude 分工，画布不反映此任务'
+                  : viewSummary.workflowName !== wf.name
+                    ? `来自工作流「${viewSummary.workflowName}」`
+                    : '工作流运行'}
+              </span>
+              <IconButton size="sm" icon="x" label="退出查看，回到编辑" onClick={() => selectRun(null)} />
+            </div>
+          )}
+
+          {/* 待确认的人工节点 */}
+          {runActive && waitingNodes.length > 0 && (
+            <div className="canvas-approvals">
+              {waitingNodes.map((id) => (
+                <ActionCard key={id} icon="hand" title={<>等待你确认：{titleOf(id)}</>}>
+                  <Button size="sm" variant="primary" onClick={() => approve(id, true)}>
+                    批准
+                  </Button>
+                  <Button size="sm" variant="danger" onClick={() => approve(id, false)}>
+                    驳回
+                  </Button>
+                </ActionCard>
+              ))}
+            </div>
+          )}
+
+          {/* 右上：节点编辑 */}
+          {selected && (
+            <div className="canvas-inspector">
+              <IconButton size="sm" icon="x" label="关闭" className="canvas-inspector-close" onClick={() => setSelectedId(null)} />
+              <Inspector
+                node={selected}
+                onChange={(p) => updateNodeData(selected.id, p)}
+                onDelete={() => deleteNode(selected.id)}
+              />
+            </div>
+          )}
+
+          {/* 底部：与对话输入框同款的操作坞——运行位置、添加节点、保存与运行 */}
+          <div className="canvas-dock-wrap">
+            <div className={`composer-card canvas-dock ${busy && viewRunId ? 'is-busy' : ''}`}>
+              <div className="composer-chips">
+                <Chip icon="monitor" readOnly title="Agent 在本机运行">
+                  此计算机
+                </Chip>
+                <Chip icon="folder" caret title={`工作目录：${wf.workspace}（点击更换）`} onClick={pickWorkspace}>
+                  {baseName(wf.workspace)}
+                </Chip>
+                <span className="composer-spacer" />
+                <span className="dock-hint">点击节点编辑 · 拖动节点边缘圆点连线</span>
+              </div>
+              <div className="composer-body dock-body">
+                <span className="dock-label">添加节点</span>
+                {(['claude', 'codex', 'antigravity'] as AgentId[]).map((a) => (
+                  <Button key={a} size="sm" variant="soft" pill className="dock-add" onClick={() => addNode('agent', a)} title={`添加 ${AGENT_LABELS[a]} 节点`}>
+                    <AgentAvatar agent={a} size="sm" /> <span className="dock-add-text">{AGENT_LABELS[a]}</span>
+                  </Button>
+                ))}
+                <Button size="sm" variant="soft" pill className="dock-add" onClick={() => addNode('human')} title="添加人工确认节点">
+                  <span className="dock-human">
+                    <Icon name="hand" size={12} />
+                  </span>
+                  <span className="dock-add-text">人工确认</span>
+                </Button>
+                <span className="composer-spacer" />
+                <Button size="sm" variant="ghost" icon={saved ? 'check' : 'save'} onClick={save} disabled={saved} title="保存工作流">
+                  <span className="dock-add-text">{saved ? '已保存' : '保存'}</span>
+                </Button>
+                {busy && viewRunId ? (
+                  <RoundButton icon="stop" tone="stop" label="停止运行" onClick={stop} />
+                ) : (
+                  <RoundButton icon="play" label="运行工作流" onClick={run} />
+                )}
+              </div>
+            </div>
+          </div>
         </main>
       )}
 
       <aside className="rightbar">
-        {mainView === 'chat' ? (
-          <div className="panel-mode">
-            <TaskProgress nodes={chatNodes} states={nodeStates} hasRun={!!viewRunId} />
-            {permissionCards}
-            {viewRunId && <RunLog events={viewEvents} titleOf={titleOf} />}
-          </div>
-        ) : (
-          <>
-            <div className="segmented">
-              <button className={rightMode === 'panel' ? 'on' : ''} onClick={() => setRightMode('panel')}>
-                面板
-              </button>
-              <button className={rightMode === 'chat' ? 'on' : ''} onClick={() => setRightMode('chat')}>
-                对话
-                {(busy || pendingPermissions.length > 0) && <span className="live-dot" />}
-              </button>
-            </div>
-            {error && (
-              <div className="error-banner" onClick={() => setError(null)}>
-                ⚠️ {error}
-              </div>
-            )}
-            {rightMode === 'chat' ? (
-              <ChatView {...chatProps} layout="side" />
-            ) : (
-              <div className="panel-mode">
-                {permissionCards}
-                {runActive &&
-                  waitingNodes.map((id) => (
-                    <div key={id} className="approval">
-                      <div>等待确认：{titleOf(id)}</div>
-                      <button className="primary" onClick={() => approve(id, true)}>
-                        批准
-                      </button>
-                      <button className="danger" onClick={() => approve(id, false)}>
-                        驳回
-                      </button>
-                    </div>
-                  ))}
-                {selected ? (
-                  <Inspector
-                    node={selected}
-                    onChange={(p) => updateNodeData(selected.id, p)}
-                    onDelete={() => deleteNode(selected.id)}
-                  />
-                ) : (
-                  <div className="hint">点击节点编辑；从节点右侧圆点拖到另一个节点左侧圆点来连线。</div>
-                )}
-                <RunLog events={viewEvents} titleOf={titleOf} />
-              </div>
-            )}
-          </>
+        {error && mainView !== 'chat' && (
+          <Banner className="rightbar-banner" onClose={() => setError(null)}>
+            {error}
+          </Banner>
         )}
+        <div className="panel-mode">
+          <TaskProgress kind={viewKind} nodes={chatNodes} states={nodeStates} hasRun={!!viewRunId} />
+          {permissionCards}
+          {viewRunId && <RunLog events={viewEvents} titleOf={titleOf} />}
+        </div>
       </aside>
     </div>
   );
@@ -495,28 +546,44 @@ const STATE_LABEL: Record<NodeRunState, string> = {
   done: '已完成',
   failed: '失败',
   skipped: '已跳过',
+  interrupted: '已中断',
 };
 
 /** 对话视图右侧：团队成员与子任务进度 */
 function TaskProgress({
+  kind,
   nodes,
   states,
   hasRun,
 }: {
+  kind: RunKind | null;
   nodes: Record<string, ChatNodeInfo>;
   states: Record<string, NodeRunState>;
   hasRun: boolean;
 }): React.JSX.Element {
   const tasks = Object.entries(nodes).filter(([id]) => id !== 'lead');
+  if (kind === 'workflow') {
+    return (
+      <Section title="工作流进度" className="progress">
+        {tasks.map(([id, n]) => (
+          <div key={id} className="progress-row">
+            <AgentAvatar agent={n.agent} size="sm" />
+            <span className="progress-title" title={n.title}>
+              {n.agent ? `${AGENT_LABELS[n.agent]} · ` : ''}
+              {n.title}
+            </span>
+            <Pill tone={nodeTone(states[id])}>{STATE_LABEL[states[id] ?? 'pending']}</Pill>
+          </div>
+        ))}
+      </Section>
+    );
+  }
   return (
-    <section className="panel progress">
-      <h3>任务进度</h3>
+    <Section title="任务进度" className="progress">
       <div className="progress-row lead">
         <AgentAvatar agent="claude" size="sm" />
         <span className="progress-title">Claude · 总负责人</span>
-        <span className={`progress-state state-${states.lead ?? 'idle'}`}>
-          {states.lead ? STATE_LABEL[states.lead] : hasRun ? '空闲' : '待命'}
-        </span>
+        <Pill tone={nodeTone(states.lead)}>{states.lead ? STATE_LABEL[states.lead] : hasRun ? '空闲' : '待命'}</Pill>
       </div>
       {tasks.length === 0 ? (
         <div className="muted small progress-empty">
@@ -529,12 +596,27 @@ function TaskProgress({
             <span className="progress-title" title={n.title}>
               {n.agent ? AGENT_LABELS[n.agent] : ''} · {n.title}
             </span>
-            <span className={`progress-state state-${states[id] ?? 'pending'}`}>{STATE_LABEL[states[id] ?? 'pending']}</span>
+            <Pill tone={nodeTone(states[id])}>{STATE_LABEL[states[id] ?? 'pending']}</Pill>
           </div>
         ))
       )}
-    </section>
+    </Section>
   );
+}
+
+/** 节点尺寸测量完成后适配视图（fitView 属性在测量前执行，首屏会裁切节点） */
+function AutoFit(): null {
+  const ready = useNodesInitialized();
+  const rf = useReactFlow();
+  useEffect(() => {
+    if (!ready) return;
+    // 头像图标异步加载后节点尺寸会再变化，稍后再适配一次
+    const fit = (): void => void rf.fitView(FIT);
+    fit();
+    const t = setTimeout(fit, 500);
+    return () => clearTimeout(t);
+  }, [ready, rf]);
+  return null;
 }
 
 function stripRunState(d: FlowNodeData): WorkflowNodeData {

@@ -31,6 +31,7 @@ export class ClaudeAdapter implements AgentAdapter {
         cwd: task.cwd,
         resume: task.resumeSessionId,
         model: task.model,
+        effort: task.effort as 'low' | 'medium' | 'high' | 'xhigh' | 'max' | undefined,
         // acceptEdits 自动放行文件编辑；共享上下文、团队工具和只读工具直接放行；
         // 其余（如运行命令）通过 canUseTool 交给界面上的用户批准
         permissionMode: 'acceptEdits',

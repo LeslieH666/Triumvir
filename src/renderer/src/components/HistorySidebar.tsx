@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { Button, Icon, IconButton, StatusDot, runTone } from '../ui';
 import { baseName } from './Composer';
 import { AGENT_LABELS, type RunStatus, type RunSummary } from '@shared/types';
 
@@ -48,13 +49,16 @@ export function HistorySidebar({ runs, activeId, onSelect, onNew, onRename, onDe
 
   return (
     <section className="history">
-      <button className="new-run" onClick={() => onNew()}>
-        ＋ 新对话
-      </button>
-      <input className="history-search" placeholder="搜索历史…" value={q} onChange={(e) => setQ(e.target.value)} />
+      <Button className="new-run" icon="compose" onClick={() => onNew()}>
+        新对话
+      </Button>
+      <label className="history-search">
+        <Icon name="search" size={14} />
+        <input placeholder="搜索历史" value={q} onChange={(e) => setQ(e.target.value)} />
+      </label>
       <div className="history-list">
         {runs.length === 0 && (
-          <div className="muted history-empty">还没有运行记录。点击右上角 ▶ 运行开始第一个任务。</div>
+          <div className="muted history-empty">还没有运行记录。在下方输入框描述需求，或到画布中运行工作流。</div>
         )}
         {runs.length > 0 && groups.length === 0 && <div className="muted history-empty">没有匹配的记录</div>}
         {groups.length > 0 && <div className="history-section-label">项目</div>}
@@ -64,15 +68,15 @@ export function HistorySidebar({ runs, activeId, onSelect, onNew, onRename, onDe
           return (
             <div key={ws} className="history-group">
               <div className="history-project" title={ws}>
-                <span className="history-folder">📁</span>
+                <Icon name="folder" size={14} className="history-folder" />
                 <span className="history-project-name">{baseName(ws)}</span>
-                <button
-                  className="icon history-project-new"
-                  title={`在「${baseName(ws)}」中新建对话`}
+                <IconButton
+                  size="sm"
+                  icon="compose"
+                  className="history-project-new"
+                  label={`在「${baseName(ws)}」中新建对话`}
                   onClick={() => onNew(ws)}
-                >
-                  ✎
-                </button>
+                />
               </div>
               {items.map((r) => (
                 <div
@@ -82,7 +86,7 @@ export function HistorySidebar({ runs, activeId, onSelect, onNew, onRename, onDe
                   onDoubleClick={() => (setEditing(r.id), setDraft(r.title))}
                   title={`${r.workflowName} · ${STATUS_LABEL[r.status]}`}
                 >
-                  <span className={`status-dot status-${r.status}`} />
+                  <StatusDot tone={runTone(r.status)} pulse={r.status === 'running'} />
                   <div className="history-text">
                     {editing === r.id ? (
                       <input
@@ -108,16 +112,16 @@ export function HistorySidebar({ runs, activeId, onSelect, onNew, onRename, onDe
                   </div>
                   <span className="history-time">{ago(r.updatedAt)}</span>
                   <div className="history-actions">
-                    <button
-                      className="icon"
-                      title="重命名"
+                    <IconButton
+                      size="sm"
+                      icon="pencil"
+                      label="重命名"
                       onClick={(e) => (e.stopPropagation(), setEditing(r.id), setDraft(r.title))}
-                    >
-                      ✎
-                    </button>
-                    <button
-                      className="icon"
-                      title="删除"
+                    />
+                    <IconButton
+                      size="sm"
+                      icon="trash"
+                      label="删除"
                       onClick={(e) => {
                         e.stopPropagation();
                         if (
@@ -125,16 +129,14 @@ export function HistorySidebar({ runs, activeId, onSelect, onNew, onRename, onDe
                         )
                           onDelete(r.id);
                       }}
-                    >
-                      🗑
-                    </button>
+                    />
                   </div>
                 </div>
               ))}
               {all.length > 5 && !q.trim() && (
-                <button className="link history-more" onClick={() => setExpanded({ ...expanded, [ws]: !open })}>
+                <Button variant="link" className="history-more" onClick={() => setExpanded({ ...expanded, [ws]: !open })}>
                   {open ? '收起' : `展开显示（还有 ${all.length - 5} 条）`}
-                </button>
+                </Button>
               )}
             </div>
           );
