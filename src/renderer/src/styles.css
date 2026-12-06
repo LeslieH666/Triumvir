@@ -244,6 +244,8 @@ img.avatar.has-icon { background: none !important; border-radius: 24%; object-fi
 .chat-main .chat-composer-wrap { padding: 0 max(28px, calc((100% - 800px) / 2)) 22px; }
 .composer-card { border: 1px solid var(--border); border-radius: var(--radius-xl); background: var(--bg-sunken); box-shadow: var(--shadow-md); }
 .composer-chips { display: flex; align-items: center; gap: 2px; padding: 5px 8px 4px; min-width: 0; }
+/* 文件夹选择外层也参与收缩，窄窗口下名称省略而不是盖住右侧的提示 / 切换 */
+.composer-chips > .menu-anchor { display: flex; min-width: 0; }
 .composer-body { background: var(--bg-card); margin: 0 -1px -1px; border: 1px solid var(--border); border-radius: var(--radius-xl); transition: border-color var(--dur) var(--ease), box-shadow var(--dur) var(--ease); }
 .composer-card:focus-within .composer-body { border-color: var(--border-strong); }
 .composer-body textarea { display: block; resize: none; border: none; background: transparent; padding: 13px 15px 4px; font-size: var(--text-lg); line-height: 1.55; max-height: 240px; outline: none; box-shadow: none; }
@@ -527,8 +529,10 @@ div.model-row.compact select { padding: 4px 6px; font-size: var(--text-sm); back
 .composer-notice-actions { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; align-items: center; }
 .composer-notice-error { color: var(--danger); margin-top: 2px; }
 .composer-card.is-dragging { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft), var(--shadow-md); }
-.composer-drop-hint { margin-left: auto; font-size: var(--text-xs); color: var(--accent-text); }
-.composer-intent { width: auto; padding: 3px 6px; font-size: var(--text-sm); border-radius: var(--radius-md); }
+.composer-drop-hint { font-size: var(--text-xs); color: var(--accent-text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+/* 输入框顶部一行的右侧：拖放提示 / 远程完全访问提示 / 补充·纠正切换，靠右排列，不挤出卡片 */
+.composer-head-end { margin-left: auto; display: flex; align-items: center; justify-content: flex-end; gap: 8px; min-width: 0; padding-left: 6px; }
+.composer-intent { flex: none; display: inline-flex; }
 
 /* 附件 */
 .attach-bar { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 12px 0; }
@@ -677,7 +681,9 @@ div.model-row.compact select { padding: 4px 6px; font-size: var(--text-sm); back
 .device-menu-note { padding: 6px 10px 8px 34px; font-size: var(--text-xs); color: var(--text-3); line-height: 1.5; }
 .device-item .ui-menu-icon { display: inline-flex; align-items: center; justify-content: center; }
 .device-item-state { max-width: 140px; }
-.composer-remote-warn { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; font-size: var(--text-xs); color: var(--warn); }
+.composer-remote-warn { display: inline-flex; align-items: center; gap: 4px; min-width: 0; font-size: var(--text-xs); color: var(--warn); }
+.composer-remote-warn > .icon-svg { flex: none; }
+.composer-remote-warn-text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 
 .connect-target { display: flex; align-items: center; gap: 6px; margin-bottom: 10px; }
 .connect-steps { list-style: none; margin: 0 0 12px; padding: 0; display: flex; flex-direction: column; gap: 6px; }

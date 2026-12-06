@@ -1,6 +1,6 @@
 import { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react';
 import type { AttachmentDraft, MessageIntent } from '@shared/types';
-import { Chip, Icon, IconButton, Menu, MenuItem, MenuLabel, MenuSeparator, RoundButton } from '../ui';
+import { Chip, Icon, IconButton, Menu, MenuItem, MenuLabel, MenuSeparator, RoundButton, Segmented } from '../ui';
 import { PermissionPicker } from './PermissionPicker';
 import { AttachmentBar, addDrafts, fileToDraft, revokePreview, type DraftItem } from './Attachments';
 import { AvailabilityNotice } from './AvailabilityNotice';
@@ -69,6 +69,8 @@ interface Props {
 /** 菜单与悬停提示里显示的路径：远程只显示设备上的路径 */
 const pathOf = (w: string): string => (isRemote(w) ? parseWorkspace(w).path : w);
 
+const INTENT_TITLE = '补充和纠正都会排队。纠正会在下一轮标记给统筹。';
+
 /** 主流 Agent 应用式输入框：上方是运行位置与项目，下方是工具栏与圆形发送按钮 */
 export function Composer(props: Props): React.JSX.Element {
   const { workspace, workspaceLocked, busy, targets, allowQueue, allowAttachments } = props;
@@ -94,6 +96,8 @@ export function Composer(props: Props): React.JSX.Element {
   const blocked = (busy && !allowQueue) || !!props.disabled || noTarget || !!props.sendBlockedReason;
   const hasContent = !!text.trim() || drafts.length > 0;
   const canSend = !blocked && hasContent;
+  // 工具栏只放一个圆形主按钮：运行中输入框为空（或不允许排队）时是停止，有内容时是发送（排队）
+  const showStop = busy && !!props.onStop && (!allowQueue || !hasContent);
 
   // 输入框随内容增高
   useLayoutEffect(() => {
@@ -263,11 +267,29 @@ export function Composer(props: Props): React.JSX.Element {
               </Menu>
             )}
           </div>
-          {dragging && <span className="composer-drop-hint">松开即可添加附件</span>}
-          {remoteFull && !dragging && (
-            <span className="composer-remote-warn" title={`完全访问。Agent 将在 ${props.remoteLabel} 上直接执行命令，无需确认。`}>
-              <Icon name="unlock" size={12} /> 命令无需确认
-            </span>
+          {(dragging || remoteFull || queueing) && (
+            <div className="composer-head-end">
+              {dragging && <span className="composer-drop-hint">松开即可添加附件</span>}
+              {remoteFull && !dragging && (
+                <span className="composer-remote-warn" title={`完全访问。Agent 将在 ${props.remoteLabel} 上直接执行命令，无需确认。`}>
+                  <Icon name="unlock" size={12} />
+                  <span className="composer-remote-warn-text">命令无需确认</span>
+                </span>
+              )}
+              {queueing && (
+                <div className="composer-intent" role="group" aria-label="消息类型" title={INTENT_TITLE}>
+                  <Segmented<MessageIntent>
+                    size="sm"
+                    value={intent}
+                    onChange={setIntent}
+                    options={[
+                      { value: 'supplement', label: '补充', title: INTENT_TITLE },
+                      { value: 'correction', label: '纠正', title: INTENT_TITLE },
+                    ]}
+                  />
+                </div>
+              )}
+            </div>
           )}
         </div>
         <div className="composer-body">
@@ -335,20 +357,9 @@ export function Composer(props: Props): React.JSX.Element {
             )}
             <div className="composer-spacer" />
             <PermissionPicker />
-            {busy && props.onStop && <RoundButton icon="stop" tone="stop" label="停止本轮" onClick={props.onStop} />}
-            {queueing && (
-              <select
-                className="composer-intent"
-                aria-label="消息类型"
-                title="补充和纠正都会排队。纠正会在下一轮标记给统筹。"
-                value={intent}
-                onChange={(e) => setIntent(e.target.value as MessageIntent)}
-              >
-                <option value="supplement">补充</option>
-                <option value="correction">纠正</option>
-              </select>
-            )}
-            {(!busy || allowQueue || !props.onStop) && (
+            {showStop ? (
+              <RoundButton icon="stop" tone="stop" label="停止本轮" onClick={props.onStop} />
+            ) : (
               <RoundButton icon="arrowUp" label={sendTitle} disabled={!canSend || !!props.holdSend} onClick={() => submit()} />
             )}
           </div>

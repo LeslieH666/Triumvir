@@ -17,22 +17,68 @@ const base = {
 };
 
 describe('Composer', () => {
-  it('运行中发送按钮与停止按钮并存，可选择“纠正”', () => {
-    const onSend = vi.fn(async () => true);
+  it('运行中输入框为空时只显示停止，有内容时换成发送（排队）', () => {
     const onStop = vi.fn();
-    render(<Composer {...base} busy onSend={onSend} onStop={onStop} />);
+    render(<Composer {...base} busy onSend={vi.fn(async () => true)} onStop={onStop} />);
     expect(screen.getByLabelText('停止本轮')).toBeTruthy();
-    fireEvent.change(screen.getByLabelText('消息类型'), { target: { value: 'correction' } });
-    fireEvent.change(screen.getByRole('textbox'), { target: { value: '改用 GraphQL' } });
-    fireEvent.click(screen.getByLabelText(/^发送/));
+    expect(screen.queryByLabelText(/^发送/)).toBeNull();
+    fireEvent.click(screen.getByLabelText('停止本轮'));
+    expect(onStop).toHaveBeenCalledTimes(1);
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: '再加个测试' } });
+    expect(screen.queryByLabelText('停止本轮')).toBeNull();
+    expect(screen.getByLabelText('发送到队列（Enter）')).toBeTruthy();
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: '  ' } });
+    expect(screen.getByLabelText('停止本轮')).toBeTruthy();
+  });
+
+  it('运行中只有附件时也显示发送', async () => {
+    render(<Composer {...base} busy onSend={vi.fn(async () => true)} onStop={vi.fn()} />);
+    const file = new File(['x'], 'a.txt', { type: 'text/plain' });
+    fireEvent.change(screen.getByTestId('attach-input'), { target: { files: [file] } });
+    await vi.waitFor(() => expect(screen.getByLabelText('发送到队列（Enter）')).toBeTruthy());
+    expect(screen.queryByLabelText('停止本轮')).toBeNull();
+  });
+
+  it('不允许排队时运行中始终是停止钮，也不显示补充 / 纠正', () => {
+    render(<Composer {...base} allowQueue={false} busy onSend={vi.fn()} onStop={vi.fn()} />);
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: '有内容' } });
+    expect(screen.getByLabelText('停止本轮')).toBeTruthy();
+    expect(screen.queryByLabelText(/^发送/)).toBeNull();
+    expect(screen.queryByRole('group', { name: '消息类型' })).toBeNull();
+  });
+
+  it('排队时顶部出现补充 / 纠正切换，选「纠正」后发送带 intent: correction', () => {
+    const onSend = vi.fn(async () => true);
+    const { container } = render(<Composer {...base} busy onSend={onSend} onStop={vi.fn()} />);
+    const group = screen.getByRole('group', { name: '消息类型' });
+    // 在输入框顶部一行，而不在工具栏
+    expect(container.querySelector('.composer-chips')?.contains(group)).toBe(true);
+    expect(container.querySelector('.composer-toolbar')?.contains(group)).toBe(false);
+    expect(group.getAttribute('title')).toContain('纠正会在下一轮标记给统筹');
+    expect(screen.getByRole('tab', { name: '补充' }).getAttribute('aria-selected')).toBe('true');
+    fireEvent.click(screen.getByRole('tab', { name: '纠正' }));
+    expect(screen.getByRole('tab', { name: '纠正' }).getAttribute('aria-selected')).toBe('true');
+    const box = screen.getByRole('textbox') as HTMLTextAreaElement;
+    expect(box.placeholder).toBe('补充或纠正本轮任务…');
+    fireEvent.change(box, { target: { value: '改用 GraphQL' } });
+    fireEvent.keyDown(box, { key: 'Enter' });
     expect(onSend).toHaveBeenCalledWith('改用 GraphQL', { intent: 'correction', attachments: [] }, undefined);
-    expect((screen.getByLabelText('消息类型') as HTMLSelectElement).value).toBe('supplement');
+    // 发送后恢复为「补充」
+    expect(screen.getByRole('tab', { name: '补充' }).getAttribute('aria-selected')).toBe('true');
+  });
+
+  it('运行中工具栏右侧只有权限选择和一个圆形主按钮', () => {
+    const { container } = render(<Composer {...base} busy onSend={vi.fn()} onStop={vi.fn()} />);
+    const toolbar = container.querySelector('.composer-toolbar')!;
+    const after = [...toolbar.children].slice([...toolbar.children].findIndex((c) => c.classList.contains('composer-spacer')) + 1);
+    expect(after).toHaveLength(2);
+    expect(toolbar.querySelector('select')).toBeNull();
   });
 
   it('空闲时不显示意图选择，也不传 intent', () => {
     const onSend = vi.fn(async () => true);
     render(<Composer {...base} busy={false} onSend={onSend} />);
-    expect(screen.queryByLabelText('消息类型')).toBeNull();
+    expect(screen.queryByRole('group', { name: '消息类型' })).toBeNull();
     fireEvent.change(screen.getByRole('textbox'), { target: { value: '你好' } });
     fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' });
     expect(onSend).toHaveBeenCalledWith('你好', { intent: undefined, attachments: [] }, undefined);
