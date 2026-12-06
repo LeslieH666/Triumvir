@@ -28,8 +28,9 @@ src/
 │  │  ├─ codex.ts           @openai/codex-sdk 的 Thread.runStreamed()
 │  │  └─ antigravity.ts     ~/.gemini/antigravity/bin/agentapi
 │  ├─ context/store.ts      共享上下文“黑板”（JSON 持久化）
-│  ├─ mcp/server.ts         本地 MCP 服务 http://127.0.0.1:47821/mcp（开发版 47831）
-│  │                        工具：context_list / context_read / context_write
+│  ├─ mcp/server.ts         本地 MCP 服务 http://127.0.0.1:47821/mcp/<token>（开发版 47831）
+│  │                        全局与按 (runId, lead|task|team) HMAC 派生的能力凭证路由
+│  │                        工具：context_list / context_read / context_write 与 team 工具
 │  └─ workflow/engine.ts    DAG 执行器：并行、人工确认、失败跳过下游、取消
 ├─ preload/                 window.hub 安全桥接
 └─ renderer/                React + React Flow 界面
@@ -50,7 +51,7 @@ src/
 **尚未验证：**
 - 真实跑一次工作流（会消耗各家额度）。
 - Antigravity 适配器：`agentapi` 的输出格式还不清楚。目前是从输出里提取会话 UUID，再轮询 `get-conversation-metadata` 判断是否完成。第一次跑完后需要按实际输出修改 `looksFinished()`。
-- Antigravity 接入共享上下文：需要手动在 Antigravity 的 MCP 配置里加上 `http://127.0.0.1:47821/mcp`（平台不会自动改你的配置文件）。
+- Antigravity 接入共享上下文：每次由平台分派给 Antigravity 的成员任务，提示词中会自动注入该任务专属的已认证 HTTP MCP 地址（`http://127.0.0.1:47821/mcp/<taskToken>/<runId>/<taskId>`，开发版端口 `47831`）与调用说明。如需在 Antigravity 中手动配置全局共享上下文，请从应用数据目录的 `mcp-token` 文件读取主 token，并配置为 `http://127.0.0.1:47821/mcp/<token>`（不含 token 的旧路径会返回 404/401）。
 - 开发版与已安装的 App 相互隔离：`npm run dev` / `npm start` 使用端口 47831 和数据目录 `~/Library/Application Support/agent-hub-dev`，窗口名为 Triumvir Dev；已安装的 Triumvir 使用 47821 和 `agent-hub`。两者可以同时运行。
 
 ## 下一步

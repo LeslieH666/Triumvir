@@ -11,24 +11,33 @@
 #
 # 前提：~/.ssh/config 中有 Host win（免密），Windows 用户保持登录在桌面
 # 环境变量：
-#   WIN_HOST  SSH 主机别名，默认 win
-#   WIN_DIR   远端目录，默认 D:\triumvir（测试机 C 盘空间紧张，统一放 D 盘）；
-#             多人并行测试时各用一个目录，如 D:\triumvir-fe；npm 缓存、临时文件、electron-builder 缓存放在 <WIN_DIR>-cache
-#   GUI_WAIT  启动后等待截图的秒数，默认 15
+#   WIN_HOST        SSH 主机别名，默认 win
+#   WIN_DIR         远端目录，默认 D:\triumvir（测试机 C 盘空间紧张，统一放 D 盘）；
+#                   多人并行测试时各用一个目录，如 D:\triumvir-fe；npm 缓存、临时文件、electron-builder 缓存放在 <WIN_DIR>-cache
+#   GUI_WAIT        启动后等待截图的秒数，默认 15
+#   WIN_VERSION     可选：覆盖打包版本号（仅修改远端副本，不改本机 package.json）
+#   WIN_CHANNEL     可选：更新通道（stable | beta），用于 electron-builder publish channel（beta 时生成 beta.yml）
+#   WIN_PUBLISH_URL 可选：generic publish URL（默认 http://127.0.0.1:47900/<channel>）
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 HOST="${WIN_HOST:-win}"
 DIR="${WIN_DIR:-D:\\triumvir}"
 WAIT="${GUI_WAIT:-15}"
+WIN_VERSION="${WIN_VERSION:-}"
+WIN_CHANNEL="${WIN_CHANNEL:-}"
+WIN_PUBLISH_URL="${WIN_PUBLISH_URL:-}"
 NAME="$(basename "${DIR//\\//}")"
 OUT="$ROOT/.win-test/$NAME"
 GUI=0; DIST=0
-for a in "$@"; do
-  case "$a" in
-    --gui) GUI=1 ;;
-    --dist) DIST=1 ;;
-    *) echo "未知参数：$a（可用 --gui --dist）" >&2; exit 2 ;;
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --gui) GUI=1; shift ;;
+    --dist) DIST=1; shift ;;
+    --version) WIN_VERSION="${2:-}"; shift 2 ;;
+    --channel) WIN_CHANNEL="${2:-}"; shift 2 ;;
+    --publish-url) WIN_PUBLISH_URL="${2:-}"; shift 2 ;;
+    *) echo "未知参数：$1（可用 --gui --dist --version <ver> --channel <ch> --publish-url <url>）" >&2; exit 2 ;;
   esac
 done
 DIR_FWD="/${DIR//\\//}"          # scp 路径形式：/C:/triumvir
@@ -103,18 +112,33 @@ EOF
 
 if [ "$DIST" = 1 ]; then
   echo "▸ 打包 Windows 安装包"
+  # PowerShell 会把以 - 开头且含点号的参数拆开（-c.publish.x=y → -c 和 .publish.x=y），每个参数用单引号包住
+  EB_EXTRA_ARGS=""
+  if [ -n "$WIN_VERSION" ]; then
+    EB_EXTRA_ARGS="$EB_EXTRA_ARGS '-c.extraMetadata.version=$WIN_VERSION'"
+  fi
+  if [ -n "$WIN_PUBLISH_URL" ]; then
+    EB_EXTRA_ARGS="$EB_EXTRA_ARGS '-c.publish.provider=generic' '-c.publish.url=$WIN_PUBLISH_URL'"
+  fi
+  if [ -n "$WIN_CHANNEL" ]; then
+    if [ "$WIN_CHANNEL" = "beta" ]; then
+      EB_EXTRA_ARGS="$EB_EXTRA_ARGS '-c.publish.channel=beta'"
+    fi
+  fi
   remote_ps <<EOF
 Set-Location '$DIR'
 \$ErrorActionPreference = 'Continue'
-\$log = npx electron-builder --win 2>&1 | ForEach-Object { "\$_" }
+if (Test-Path dist) { Remove-Item -Recurse -Force dist }
+\$log = npx electron-builder --win $EB_EXTRA_ARGS 2>&1 | ForEach-Object { "\$_" }
 if (\$LASTEXITCODE) { \$log | Select-Object -Last 40; throw '打包失败' }
 Get-ChildItem dist -File | ForEach-Object { "\$(\$_.Name)  \$([math]::Round(\$_.Length/1MB,1)) MB" }
 EOF
   mkdir -p "$OUT/dist"
-  for f in $(ssh "$HOST" "Get-ChildItem '$DIR\\dist\\*' -File -Include *.exe,*.zip -Name" | tr -d '\r'); do
+  rm -f "$OUT/dist/"*.exe "$OUT/dist/"*.blockmap "$OUT/dist/"*.yml "$OUT/dist/"*.zip 2>/dev/null || true
+  for f in $(ssh "$HOST" "Get-ChildItem '$DIR\\dist\\*' -File -Include *.exe,*.blockmap,*.yml,*.zip -Name" | tr -d '\r'); do
     scp -q "$HOST:$DIR_FWD/dist/$f" "$OUT/dist/"
   done
-  echo "  安装包已拉回 $OUT/dist/"
+  echo "  安装包与更新清单已拉回 $OUT/dist/"
 fi
 
 if [ "$GUI" = 1 ]; then

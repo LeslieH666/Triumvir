@@ -1,4 +1,6 @@
-import { useSyncExternalStore } from 'react';
+import { useMemo, useSyncExternalStore } from 'react';
+import { applyStatus, getRemoteState, useRemote } from './remoteStore';
+import { LOCAL_HOST } from './workspaceUri';
 import type { QuotaMap } from '@shared/types';
 
 /** 三家 Agent 的剩余额度：全局共享，首次使用时从主进程加载，之后跟随主进程推送更新 */
@@ -34,12 +36,22 @@ function subscribe(l: () => void): () => void {
   return () => listeners.delete(l);
 }
 
+/** 当前运行位置的额度：远程设备取 RemoteStatus.quota（远程可能是另一个账号） */
 export function useQuotaStore(): State {
-  return useSyncExternalStore(subscribe, () => state);
+  const local = useSyncExternalStore(subscribe, () => state);
+  const { location, statuses } = useRemote();
+  const remote = location === LOCAL_HOST ? undefined : (statuses[location]?.quota ?? null);
+  return useMemo(() => (remote === undefined ? local : { quota: remote, refreshing: false }), [local, remote]);
 }
 
 /** 强制重新查询三家额度（跳过主进程的缓存） */
 export async function refreshQuota(): Promise<void> {
+  const { location } = getRemoteState();
+  if (location !== LOCAL_HOST) {
+    const list = await window.hub.remoteStatus(location).catch(() => []);
+    list.forEach(applyStatus);
+    return;
+  }
   if (state.refreshing) return;
   set({ refreshing: true });
   try {

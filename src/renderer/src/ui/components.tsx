@@ -4,7 +4,7 @@
  * 所有界面都应从这里取控件，而不是手写 className：
  * 颜色、圆角、阴影统一来自 tokens.css 的语义令牌，浅色 / 深色自动适配。
  */
-import { forwardRef, type ButtonHTMLAttributes, type HTMLAttributes, type ReactNode } from 'react';
+import { forwardRef, useEffect, type ButtonHTMLAttributes, type HTMLAttributes, type ReactNode } from 'react';
 import type { NodeRunState, RunStatus } from '@shared/types';
 import { Icon, type IconName } from './Icon';
 
@@ -351,5 +351,64 @@ export function Section({
       </h3>
       {children}
     </section>
+  );
+}
+
+/* ---------------- Dialog ---------------- */
+/**
+ * 模态对话框：遮罩 + 居中卡片，Esc 或点遮罩关闭。
+ * inline：不加遮罩，直接嵌在页面里（组件库展示用）。
+ */
+export function Dialog({
+  title,
+  children,
+  footer,
+  onClose,
+  width = 520,
+  inline,
+  className,
+}: {
+  title: ReactNode;
+  children: ReactNode;
+  footer?: ReactNode;
+  onClose?(): void;
+  width?: number;
+  inline?: boolean;
+  className?: string;
+}): React.JSX.Element {
+  useEffect(() => {
+    if (inline || !onClose) return;
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [inline, onClose]);
+  const card = (
+    <div
+      role="dialog"
+      aria-modal={!inline}
+      aria-label={typeof title === 'string' ? title : undefined}
+      className={cx('ui-dialog', className)}
+      style={{ width }}
+      onClick={(e) => e.stopPropagation()}
+    >
+      <div className="ui-dialog-head">
+        <span className="ui-dialog-title">{title}</span>
+        {onClose && (
+          <button type="button" className="ui-banner-close" aria-label="关闭" onClick={onClose}>
+            <Icon name="x" size={13} />
+          </button>
+        )}
+      </div>
+      <div className="ui-dialog-body">{children}</div>
+      {footer && <div className="ui-dialog-foot">{footer}</div>}
+    </div>
+  );
+  if (inline) return card;
+  return (
+    <div className="ui-dialog-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose?.()}>
+      {card}
+    </div>
   );
 }

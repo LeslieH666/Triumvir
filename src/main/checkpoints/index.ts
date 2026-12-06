@@ -1,0 +1,26 @@
+export {
+  canonicalPathKey,
+  CheckpointStore,
+  DEFAULT_MAX_FILE_BYTES,
+  DEFAULT_MAX_PROJECT_BYTES,
+  fromPosixRel,
+  hashFile,
+  isValidSha256,
+  projectKeyFor,
+  resolveSafeWorkspacePath,
+  toPosixRel,
+  validateSafeRelPath,
+  type CheckpointManifest,
+  type CheckpointStoreOptions,
+  type DiffResult,
+  type GcResult,
+  type ManifestFileStat,
+  type RestoreOptions,
+  type SnapshotResult,
+} from './store';
+export {
+  computeContextChanges,
+  computeContextChangesFromSnapshot,
+  detectIrreversible,
+  rollbackContextEntries,
+} from './preview';

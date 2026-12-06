@@ -1,8 +1,11 @@
 import {
   AGENT_LABELS,
+  AVAILABILITY_LABELS,
   DEFAULT_ROLES,
   ROLE_DESCRIPTIONS,
   type AgentId,
+  type Availability,
+  type AvailabilityMap,
   type Role,
   type RoleAssignment,
   type RoleScores,
@@ -10,15 +13,7 @@ import {
 
 /**
  * 方案评审：用“谁的方案最好”作为分工依据。
- *
- * 相比“各写一份计划、互相投票、通过率最高者负责”，这里做了几处改进：
- * 1. 一份方案同时覆盖前端与后端两部分，出方案、评审各只需一轮（两轮内部都并行），共 6 次调用；
- * 2. 盲评：方案以 A/B/C 呈现，且不评自己的方案，避免自评偏高或认出“自家”方案；
- * 3. 打分（0–10）代替通过 / 不通过，前端、后端分开打分，区分度更高；
- * 4. 分配时整体最优：枚举三人三职的全部排列，取「前端得分 + 后端得分」最大者，
- *    同一个 Agent 不会同时包揽前后端，剩下的一位负责审查与文案；平分时倾向默认分工；
- * 5. 胜出的方案不浪费：写入共享上下文（plan-frontend / plan-backend），由方案作者按自己的方案实现；
- * 6. 出方案和评审都在只读模式下进行，不会改动工作区。
+ * 支持根据当前可用成员（3 人或 2 人）进行盲评与整体最优分工，并在部分成员不可用时按规则重映射。
  */
 
 export const AGENTS: AgentId[] = ['claude', 'codex', 'antigravity'];
@@ -98,12 +93,32 @@ export function averageScores(
   return scores;
 }
 
-/** 枚举全部排列，取前端 + 后端得分最高的分工；平分时与默认分工越接近越好 */
-export function bestAssignment(scores: RoleScores): RoleAssignment {
-  let best: RoleAssignment = { ...DEFAULT_ROLES };
+/**
+ * 枚举可用成员的合法分工，取前端 + 后端得分最高者；平分时与默认分工越接近越好。
+ * - 3 人可用：三人三职全排列（互不重复）
+ * - 2 人可用：允许前端负责人兼审查与文案，但审查 ≠ 后端实现者
+ * - 1 人可用：由唯一可用成员承担三职
+ */
+export function bestAssignment(scores: RoleScores, available: AgentId[] = AGENTS): RoleAssignment {
+  const pool = [...new Set(available)];
+  if (pool.length === 0) return { ...DEFAULT_ROLES };
+  if (pool.length === 1) return { frontend: pool[0], backend: pool[0], review: pool[0] };
+
+  const candidates: RoleAssignment[] = [];
+  if (pool.length >= 3) {
+    for (const perm of permutations(pool)) {
+      candidates.push({ frontend: perm[0], backend: perm[1], review: perm[2] });
+    }
+  } else {
+    // 2 人：A 前端 + 审查，B 后端；或 B 前端 + 审查，A 后端（保证审查 ≠ 后端）
+    const [a, b] = pool;
+    candidates.push({ frontend: a, backend: b, review: a });
+    candidates.push({ frontend: b, backend: a, review: b });
+  }
+
+  let best = candidates[0];
   let bestKey = -Infinity;
-  for (const perm of permutations(AGENTS)) {
-    const r = Object.fromEntries(ROLES.map((role, i) => [role, perm[i]])) as RoleAssignment;
+  for (const r of candidates) {
     const total = (scores[r.frontend]?.frontend ?? 0) + (scores[r.backend]?.backend ?? 0);
     const sameAsDefault = ROLES.filter((role) => r[role] === DEFAULT_ROLES[role]).length;
     const key = total * 10 + sameAsDefault * 0.01;
@@ -113,6 +128,158 @@ export function bestAssignment(scores: RoleScores): RoleAssignment {
     }
   }
   return best;
+}
+
+export type RemapResult =
+  | {
+      ok: true;
+      roles: RoleAssignment;
+      source: 'default' | 'manual' | 'review' | 'project' | 'fallback';
+      lead: AgentId;
+      unavailable: Partial<Record<AgentId, Availability>>;
+      note?: string;
+      /** 仅 Claude 一人可用，审查任务使用独立只读会话 */
+      soloClaude?: boolean;
+    }
+  | {
+      ok: false;
+      error: string;
+      unavailable: Partial<Record<AgentId, Availability>>;
+    };
+
+/**
+ * 按当前可用成员重映射分工（docs/edge-cases.md §8.3 & contract-w1 第 5 条）：
+ * - 0 人可用：返回错误，说明各成员原因
+ * - Claude 不可用且 Codex 可用：Codex 担任统筹（lead = 'codex'）
+ * - Claude 与 Codex 均不可用（仅 Gemini 可用）：无法担任对话统筹，返回错误
+ * - 手动分工：不重映射 roles（界面发送前提示），仅在需要时切换 lead
+ * - 3 人可用：原样保留
+ * - 2 人可用（A、B）：A 前端，B 后端，审查交给 A（优先沿用原分工中仍可用的职责，其次按评审分数）
+ * - 1 人可用：仅 Claude 时全包 + soloClaude；仅 Codex 时 Codex 担任统筹并全包
+ */
+export function remapRoles(
+  baseRoles: RoleAssignment,
+  baseSource: 'default' | 'manual' | 'review' | 'project',
+  availability: AvailabilityMap,
+  scores?: RoleScores,
+): RemapResult {
+  const available = AGENTS.filter((a) => availability[a].state === 'ready');
+  const unavailable: Partial<Record<AgentId, Availability>> = {};
+  for (const a of AGENTS) {
+    if (availability[a].state !== 'ready') unavailable[a] = availability[a].state;
+  }
+
+  const unavailableSummary = (): string =>
+    (Object.entries(unavailable) as [AgentId, Availability][])
+      .map(([a, st]) => `${AGENT_LABELS[a]}（${AVAILABILITY_LABELS[st]}）`)
+      .join('、');
+
+  if (available.length === 0) {
+    return {
+      ok: false,
+      unavailable,
+      error: `当前没有可用成员（${unavailableSummary()}），请先登录、启动应用或等待额度重置后再试。`,
+    };
+  }
+
+  const lead: AgentId | null = available.includes('claude')
+    ? 'claude'
+    : available.includes('codex')
+      ? 'codex'
+      : null;
+
+  if (!lead) {
+    return {
+      ok: false,
+      unavailable,
+      error: `对话模式需要 Claude 或 Codex 担任统筹（当前不可用：${unavailableSummary()}）。请先登录 Claude/Codex，或改用工作流模式。`,
+    };
+  }
+
+  if (baseSource === 'manual') {
+    const soloClaude = available.length === 1 && available[0] === 'claude';
+    const leadNote =
+      lead !== 'claude'
+        ? `Claude ${AVAILABILITY_LABELS[availability.claude.state]}，本轮改由 ${AGENT_LABELS[lead]} 担任统筹`
+        : undefined;
+    return {
+      ok: true,
+      roles: { ...baseRoles },
+      source: 'manual',
+      lead,
+      unavailable,
+      ...(leadNote ? { note: leadNote } : {}),
+      ...(soloClaude ? { soloClaude: true } : {}),
+    };
+  }
+
+  if (available.length === 3) {
+    return {
+      ok: true,
+      roles: { ...baseRoles },
+      source: baseSource,
+      lead: 'claude',
+      unavailable: {},
+    };
+  }
+
+  if (available.length === 2) {
+    const [a, b] = available;
+    let frontend: AgentId;
+    let backend: AgentId;
+
+    const feOk = available.includes(baseRoles.frontend);
+    const beOk = available.includes(baseRoles.backend);
+    if (feOk && beOk && baseRoles.frontend !== baseRoles.backend) {
+      frontend = baseRoles.frontend;
+      backend = baseRoles.backend;
+    } else if (feOk && !beOk) {
+      frontend = baseRoles.frontend;
+      backend = frontend === a ? b : a;
+    } else if (!feOk && beOk) {
+      backend = baseRoles.backend;
+      frontend = backend === a ? b : a;
+    } else if (scores) {
+      const assigned = bestAssignment(scores, available);
+      frontend = assigned.frontend;
+      backend = assigned.backend;
+    } else {
+      // 回退：优先接近默认分工
+      const assigned = bestAssignment({}, available);
+      frontend = assigned.frontend;
+      backend = assigned.backend;
+    }
+
+    const roles: RoleAssignment = { frontend, backend, review: frontend };
+    const leadPart = lead !== 'claude' ? `由 ${AGENT_LABELS[lead]} 担任统筹，` : '';
+    const note = `${unavailableSummary()}，${leadPart}本轮调整为 ${AGENT_LABELS[frontend]} 负责前端与审查、${AGENT_LABELS[backend]} 负责后端`;
+    return {
+      ok: true,
+      roles,
+      source: 'fallback',
+      lead,
+      unavailable,
+      note,
+    };
+  }
+
+  // 仅 1 人可用（必为 claude 或 codex，因为仅 antigravity 已在上面返回错误）
+  const solo = available[0];
+  const roles: RoleAssignment = { frontend: solo, backend: solo, review: solo };
+  const soloClaude = solo === 'claude';
+  const note = soloClaude
+    ? `${unavailableSummary()}，本轮仅 Claude 可用，承担前后端并以独立只读会话进行审查`
+    : `${unavailableSummary()}，本轮由 Codex 担任统筹并承担全部职责`;
+
+  return {
+    ok: true,
+    roles,
+    source: 'fallback',
+    lead,
+    unavailable,
+    note,
+    ...(soloClaude ? { soloClaude: true } : {}),
+  };
 }
 
 /** 从方案中取出某一部分（## 前端 / ## 后端），取不到时返回全文 */

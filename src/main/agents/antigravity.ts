@@ -6,7 +6,7 @@ import { isAbsolute, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import type { AgentEvent, AgentHealth, TaskSpec } from '@shared/types';
-import { collaborationPreamble, type AgentAdapter, type RunContext } from './types';
+import { collaborationPreamble, SessionNotFoundError, type AgentAdapter, type RunContext } from './types';
 
 const execFileP = promisify(execFile);
 const AG_HOME = join(homedir(), '.gemini', 'antigravity');
@@ -34,6 +34,39 @@ export interface Endpoint {
 type Discovery = Endpoint | { error: string };
 let cachedEndpoint: { endpoint: Endpoint; expiresAt: number } | undefined;
 let pendingDiscovery: Promise<Discovery> | undefined;
+/** 正在运行的 Antigravity 会话（conversationId -> endpoint），用于退出或取消时中止远端会话 */
+const activeConversations = new Map<string, Endpoint>();
+
+/** 返回已安装的 Antigravity 可执行路径（macOS 为 .app，Windows 为 Antigravity.exe） */
+export function findAntigravityApp(): string | undefined {
+  return APPS.find((p) => existsSync(p));
+}
+
+/** 清除端点缓存，用于启动应用后立即重新探测 */
+export function clearDiscoveryCache(): void {
+  cachedEndpoint = undefined;
+}
+
+/** 尝试中止单个正在运行的 Antigravity 会话（忽略失败） */
+async function cancelConversation(ep: Endpoint, conversationId: string): Promise<void> {
+  const signal = AbortSignal.timeout(3000);
+  try {
+    await callLanguageServer(ep, 'CancelCascadeInvocation', { cascadeId: conversationId }, signal);
+  } catch {
+    try {
+      await call(ep, 'CancelConversation', { conversationId }, signal);
+    } catch {
+      // 忽略取消失败（会话可能已自然结束或应用已退出）
+    }
+  }
+}
+
+/** 退出 Triumvir 时取消所有仍在运行的 Antigravity 会话 */
+export async function cancelActiveAntigravityConversations(): Promise<void> {
+  const entries = [...activeConversations.entries()];
+  activeConversations.clear();
+  await Promise.allSettled(entries.map(([id, ep]) => cancelConversation(ep, id)));
+}
 
 /**
  * Antigravity：调用其本地语言服务暴露的 ConversationService（Connect HTTP+JSON）。
@@ -75,8 +108,17 @@ export class AntigravityAdapter implements AgentAdapter {
     if ('error' in ep) throw new Error(ep.error);
 
     // Antigravity 外部创建的对话不属于任何项目：文件需要用绝对路径写入工作目录（已验证可行）
+    // Antigravity 不支持按任务动态注入 MCP 配置，因此在非只读任务中附上本任务的已认证 HTTP MCP 地址与调用说明
+    const mcpBlock = !task.readOnly && ctx.mcpUrl
+      ? [
+          `本任务专属共享上下文 MCP 地址（已绑定你的任务身份与凭证，请勿泄露）：${ctx.mcpUrl}`,
+          '若当前会话未挂载 hub MCP 工具，可直接向上述地址发送 Streamable HTTP JSON-RPC POST 请求（Header: Content-Type: application/json, Accept: application/json, text/event-stream），调用 tools/call（name: context_list / context_read / context_write，arguments: {key, value?, scope?: "chat"|"project", expectedVersion?}）。',
+          '',
+        ].join('\n')
+      : '';
     const prompt =
       collaborationPreamble(this.id, task.readOnly) +
+      mcpBlock +
       `工作目录：${task.cwd}\n所有文件都用绝对路径读写在该目录下（例如 ${join(task.cwd, 'web', 'index.html')}），不要写到其他位置。\n\n` +
       task.prompt;
 
@@ -103,7 +145,19 @@ export class AntigravityAdapter implements AgentAdapter {
     let conversationId = task.resumeSessionId;
     if (conversationId) {
       // ConversationService 没有发送消息的方法；追问走 agentapi send-message，并注入连接信息
-      await agentapi(['send-message', conversationId, prompt], ep, ctx.signal);
+      // 仅针对 send-message 自身明确指向该会话不存在的错误转换为 SessionNotFoundError，避免轮询/权限调用误判（评审 #10）
+      try {
+        await agentapi(['send-message', conversationId, prompt], ep, ctx.signal);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (
+          !ctx.signal.aborted &&
+          /(?:conversation[\s_-]*(?:not[\s_-]*found|does not exist)|no such conversation|HTTP\s*404|NOT_FOUND)/i.test(msg)
+        ) {
+          throw new SessionNotFoundError('antigravity', conversationId, msg);
+        }
+        throw err;
+      }
     } else if (task.model) {
       // ConversationService 的 model 字段取值未确认；指定模型时改用文档明确的 agentapi new-conversation --model
       const out = await agentapi(['new-conversation', `--model=${task.model}`, '--title=Triumvir task', prompt], ep, ctx.signal);
@@ -121,6 +175,25 @@ export class AntigravityAdapter implements AgentAdapter {
     yield { kind: 'session', sessionId: conversationId };
     yield { kind: 'status', text: '已提交给 Antigravity，等待完成…' };
 
+    activeConversations.set(conversationId, ep);
+    let cancelSent = false;
+    const ensureCancel = async (): Promise<void> => {
+      if (cancelSent) return;
+      cancelSent = true;
+      await cancelConversation(ep, conversationId!);
+    };
+    const onAbort = (): void => {
+      void ensureCancel();
+    };
+    if (ctx.signal.aborted) {
+      await ensureCancel();
+      activeConversations.delete(conversationId);
+      throw new Error('已取消');
+    }
+    ctx.signal.addEventListener('abort', onAbort, { once: true });
+
+    let completedNormally = false;
+    try {
     const started = Date.now();
     let seenSteps = 0;
     let lastReply = '';
@@ -199,12 +272,21 @@ export class AntigravityAdapter implements AgentAdapter {
             }
           }
           const output = lastReply || '（Gemini 没有给出文字回复，请在 Antigravity 中查看完整对话）';
+          completedNormally = true;
           yield { kind: 'done', output, sessionId: conversationId };
           return;
         }
       }
     }
+    await ensureCancel();
     throw new Error('Antigravity 任务超时（30 分钟）');
+    } finally {
+      ctx.signal.removeEventListener('abort', onAbort);
+      if (!completedNormally) {
+        await ensureCancel();
+      }
+      activeConversations.delete(conversationId);
+    }
   }
 }
 

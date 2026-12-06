@@ -42,6 +42,8 @@ function load(): void {
   void window.hub.agentModels().then((models) => set({ models }));
   void window.hub.permissionMode().then((permission) => set({ permission }));
   void window.hub.roleSettings().then((roles) => set({ roles }));
+  // 旧版本「本轮临时换人」留下的记录已不再使用
+  localStorage.removeItem('tempRoles');
 }
 
 export async function setPermissionMode(mode: PermissionMode): Promise<void> {

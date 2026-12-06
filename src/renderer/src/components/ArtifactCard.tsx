@@ -2,6 +2,10 @@ import { useState } from 'react';
 import type { ArtifactReport, FileChange } from '@shared/types';
 import { Button, Icon, IconButton, Pill } from '../ui';
 import { baseName } from '../platform';
+import { isRemote, parseWorkspace } from '../workspaceUri';
+
+/** 指向本机回环地址的 URL：远程运行时这是远程设备上的端口，需要转发 */
+const LOOPBACK = /^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(:\d+)?(\/|$)/i;
 
 const STATUS: Record<FileChange['status'], { label: string; tone: 'ok' | 'accent' | 'danger' }> = {
   added: { label: '新增', tone: 'ok' },
@@ -35,6 +39,12 @@ export function ArtifactCard({
     setTimeout(() => setCopied((c) => (c === text ? null : c)), 1500);
   };
 
+  // 远程运行（§9）：地址指向远程设备上的端口，先建立本地转发再打开；文件先下载到本机再打开
+  const remote = isRemote(workspace);
+  const openUrl = (url: string): Promise<unknown> =>
+    remote && LOOPBACK.test(url) ? window.hub.remoteForward(parseWorkspace(workspace).host, url).then((local) => window.hub.openUrl(local)) : window.hub.openUrl(url);
+  const openLabel = remote ? '下载到此计算机并打开' : '打开';
+
   const added = changes.filter((c) => c.status === 'added').length;
   const lines = changes.reduce((n, c) => n + (c.status !== 'deleted' ? (c.lines ?? 0) : 0), 0);
   const run = report?.run ?? [];
@@ -57,7 +67,7 @@ export function ArtifactCard({
               <Icon name="terminal" size={14} className="artifact-icon" />
               <span className="artifact-run-label">{r.label}</span>
               {r.command && (
-                <code className="artifact-cmd" title={r.cwd ? `在 ${r.cwd} 中执行` : '在工作区根目录执行'}>
+                <code className="artifact-cmd" title={remote ? '请在远程设备的项目目录中运行此命令' : r.cwd ? `在 ${r.cwd} 中执行` : '在工作区根目录执行'}>
                   {r.cwd && r.cwd !== '.' ? `cd ${r.cwd} && ` : ''}
                   {r.command}
                 </code>
@@ -72,7 +82,7 @@ export function ArtifactCard({
                   />
                 )}
                 {r.url && (
-                  <Button size="sm" variant="soft" icon="external" onClick={() => act(window.hub.openUrl(r.url!))} title={r.url}>
+                  <Button size="sm" variant="soft" icon="external" onClick={() => act(openUrl(r.url!))} title={remote && LOOPBACK.test(r.url) ? `${r.url}（将通过 SSH 转发到此计算机）` : r.url}>
                     {r.url.replace(/^https?:\/\//, '')}
                   </Button>
                 )}
@@ -90,8 +100,8 @@ export function ArtifactCard({
               <Icon name="box" size={14} className="artifact-icon" />
               <span className="artifact-file-name">{p.label ?? baseName(p.path)}</span>
               <span className="artifact-file-path">{p.path}</span>
-              <Button size="sm" variant="ghost" icon="folder" onClick={() => act(window.hub.revealPath(workspace, p.path))}>
-                在文件夹中显示
+              <Button size="sm" variant="ghost" icon={remote ? 'external' : 'folder'} onClick={() => act(window.hub.revealPath(workspace, p.path))}>
+                {remote ? '在 VS Code 中打开' : '在文件夹中显示'}
               </Button>
             </div>
           ))}
@@ -102,10 +112,11 @@ export function ArtifactCard({
         <div className="artifact-section">
           <div className="artifact-label">关键文件</div>
           {files.map((f, i) => (
-            <button key={i} type="button" className="artifact-file is-link" onClick={() => act(window.hub.openPath(workspace, f.path))} title={`打开 ${f.path}`}>
+            <button key={i} type="button" className="artifact-file is-link" onClick={() => act(window.hub.openPath(workspace, f.path))} title={`${openLabel} ${f.path}`}>
               <Icon name="file" size={14} className="artifact-icon" />
               <span className="artifact-file-name">{f.path}</span>
               {f.description && <span className="artifact-file-desc">{f.description}</span>}
+              {remote && <span className="artifact-file-hint">下载到此计算机并打开</span>}
             </button>
           ))}
         </div>
@@ -120,8 +131,13 @@ export function ArtifactCard({
             </span>
             {lines > 0 && <span className="artifact-lines">{lines.toLocaleString()} 行</span>}
             <span className="composer-spacer" />
-            <Button size="sm" variant="ghost" icon="folder" onClick={(e) => (e.stopPropagation(), act(window.hub.revealPath(workspace, '.')))}>
-              打开工作区
+            <Button
+              size="sm"
+              variant="ghost"
+              icon={remote ? 'external' : 'folder'}
+              onClick={(e) => (e.stopPropagation(), act(window.hub.revealPath(workspace, '.')))}
+            >
+              {remote ? '在 VS Code 中打开' : '打开工作区'}
             </Button>
             <Icon name="chevron" size={13} className={`artifact-caret ${open ? 'is-open' : ''}`} />
           </button>
@@ -133,6 +149,7 @@ export function ArtifactCard({
                   type="button"
                   className="artifact-change"
                   disabled={c.status === 'deleted'}
+                  title={c.status === 'deleted' ? undefined : `${openLabel} ${c.path}`}
                   onClick={() => act(window.hub.openPath(workspace, c.path))}
                 >
                   <Pill tone={STATUS[c.status].tone}>{STATUS[c.status].label}</Pill>

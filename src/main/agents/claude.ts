@@ -8,6 +8,7 @@ import { CLAUDE_LOGIN_ERROR, claudeToken } from '../quota/claude';
 import { collaborationPreamble, type AgentAdapter, type RunContext } from './types';
 
 const CLAUDE_PROVIDERS = ['BEDROCK', 'VERTEX', 'FOUNDRY', 'MANTLE', 'ANTHROPIC_AWS', 'ANTHROPIC_GOOGLE_CLOUD'];
+const TEAM_MCP_TIMEOUT_MS = 4 * 3600 * 1000;
 
 async function hasWindowsLogin(): Promise<boolean> {
   const hasValue = (value: unknown): boolean => typeof value === 'string' && !!value.trim();
@@ -46,11 +47,15 @@ export class ClaudeAdapter implements AgentAdapter {
 
   async *run(task: TaskSpec, ctx: RunContext): AsyncIterable<AgentEvent> {
     const abortController = new AbortController();
-    ctx.signal.addEventListener('abort', () => abortController.abort(), { once: true });
+    const onAbort = (): void => abortController.abort();
+    if (ctx.signal.aborted) {
+      abortController.abort();
+      throw new Error('已取消');
+    }
+    ctx.signal.addEventListener('abort', onAbort, { once: true });
 
-    const extra = ctx.claude ?? {};
     const q = query({
-      prompt: (extra.skipPreamble ? '' : collaborationPreamble(this.id, task.readOnly)) + task.prompt,
+      prompt: (ctx.skipPreamble ? '' : collaborationPreamble(this.id, task.readOnly)) + task.prompt,
       options: {
         cwd: task.cwd,
         resume: task.resumeSessionId,
@@ -70,11 +75,13 @@ export class ClaudeAdapter implements AgentAdapter {
         },
         abortController,
         settingSources: ['user', 'project'],
-        systemPrompt: { type: 'preset', preset: 'claude_code', append: extra.systemPromptAppend },
-        // alwaysLoad：hub 工具直接出现在工具列表中，省去一次 ToolSearch
+        systemPrompt: { type: 'preset', preset: 'claude_code', append: ctx.systemPromptAppend },
+        // alwaysLoad：hub 与 team 工具直接出现在工具列表中；team 配 4h 硬超时覆盖长耗时子任务
         mcpServers: {
           hub: { type: 'http', url: ctx.mcpUrl, alwaysLoad: true },
-          ...extra.mcpServers,
+          ...(ctx.teamMcpUrl
+            ? { team: { type: 'http', url: ctx.teamMcpUrl, alwaysLoad: true, timeout: TEAM_MCP_TIMEOUT_MS } }
+            : {}),
         },
       },
     });
@@ -84,6 +91,7 @@ export class ClaudeAdapter implements AgentAdapter {
         yield* translate(msg);
       }
     } finally {
+      ctx.signal.removeEventListener('abort', onAbort);
       q.close();
     }
   }

@@ -1,7 +1,11 @@
 import { useMemo, useState } from 'react';
-import { Button, Icon, IconButton, StatusDot, runTone } from '../ui';
+import { Button, Icon, IconButton, Pill, StatusDot, runTone } from '../ui';
 import { baseName } from '../platform';
+import { LOCAL_HOST, hostOf, isRemote, parseWorkspace } from '../workspaceUri';
+import { CONN_LABELS, CONN_TONES, connState, hostLabel, useRemote } from '../remoteStore';
 import { AGENT_LABELS, type RunStatus, type RunSummary } from '@shared/types';
+import { descendants, flattenForest, groupProjectTree, lifecycleOf, type BranchNode } from '../run/branches';
+import { DeleteRunDialog, TrashDialog } from './Trash';
 
 interface Props {
   runs: RunSummary[];
@@ -15,7 +19,14 @@ interface Props {
   projects: string[];
   onRemoveProject(workspace: string): void;
   onRename(id: string, title: string): void;
-  onDelete(id: string): void;
+  /** 删除进回收站；withBranches 同时删除其分支 */
+  onDelete(id: string, withBranches: boolean): void;
+  /** 恢复归档对话 */
+  onUnarchive?(id: string): void;
+  /** 工作区失效后重新定位文件夹 */
+  onRelocate?(workspace: string): void;
+  /** 回收站入口由外部（侧栏底栏）提供时设为 false */
+  showTrash?: boolean;
 }
 
 const STATUS_LABEL: Record<RunStatus, string> = {
@@ -27,11 +38,27 @@ const STATUS_LABEL: Record<RunStatus, string> = {
 };
 
 /** 主流 Agent 应用式的会话历史：按项目（工作区）分组、搜索、重命名、删除 */
-export function HistorySidebar({ runs, activeId, onSelect, onNew, onNewProject, projects, onRemoveProject, onRename, onDelete }: Props): React.JSX.Element {
+export function HistorySidebar({
+  runs,
+  activeId,
+  onSelect,
+  onNew,
+  onNewProject,
+  projects,
+  onRemoveProject,
+  onRename,
+  onDelete,
+  onUnarchive,
+  onRelocate,
+  showTrash = true,
+}: Props): React.JSX.Element {
   const [q, setQ] = useState('');
   const [editing, setEditing] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [olderOpen, setOlderOpen] = useState<Record<string, boolean>>({});
+  const [deleting, setDeleting] = useState<RunSummary | null>(null);
+  const [trashOpen, setTrashOpen] = useState(false);
 
   const groups = useMemo(() => {
     const kw = q.trim().toLowerCase();
@@ -49,10 +76,150 @@ export function HistorySidebar({ runs, activeId, onSelect, onNew, onNewProject, 
     return [...map];
   }, [runs, q, projects]);
 
+  // 设备 → 项目：本机在前，其余按最近活跃；旧记录没有 host 时视为本机
+  const { hosts, statuses } = useRemote();
+  const devices = useMemo(() => {
+    const byHost = new Map<string, [string, RunSummary[]][]>([[LOCAL_HOST, []]]);
+    for (const g of groups) {
+      const h = g[1][0]?.host ?? hostOf(g[0] === '未知项目' ? '' : g[0]);
+      byHost.set(h, [...(byHost.get(h) ?? []), g]);
+    }
+    return [...byHost].filter(([h, gs]) => h === LOCAL_HOST || gs.length > 0);
+  }, [groups]);
+  const showDevices = devices.length > 1;
+  const [collapsedHosts, setCollapsedHosts] = useState<Record<string, boolean>>({});
+
   const commit = (id: string): void => {
     if (draft.trim()) onRename(id, draft.trim());
     setEditing(null);
   };
+
+  const renderItem = ({ run: r, depth }: BranchNode): React.JSX.Element => {
+    const life = lifecycleOf(r);
+    return (
+      <div
+        key={r.id}
+        className={`history-item ${r.id === activeId ? 'active' : ''} ${depth ? 'is-branch' : ''} is-${life}`}
+        style={depth ? { paddingLeft: 24 + Math.min(depth, 3) * 14 } : undefined}
+        onClick={() => onSelect(r.id)}
+        onDoubleClick={() => (setEditing(r.id), setDraft(r.title))}
+        title={`${r.workflowName} · ${STATUS_LABEL[r.status]}${life === 'archived' ? ' · 已归档（只读）' : life === 'missing' ? ' · 找不到项目文件夹' : ''}`}
+      >
+        {depth ? <Icon name="branch" size={12} className="history-branch-icon" /> : <StatusDot tone={runTone(r.status)} pulse={r.status === 'running'} />}
+        <div className="history-text">
+          {editing === r.id ? (
+            <input
+              autoFocus
+              className="history-rename"
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              onClick={(e) => e.stopPropagation()}
+              onBlur={() => commit(r.id)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') commit(r.id);
+                if (e.key === 'Escape') setEditing(null);
+              }}
+            />
+          ) : (
+            <div className="history-title">{r.title}</div>
+          )}
+          <div className="history-meta">
+            {life === 'archived' && <Pill className="history-mark">已归档</Pill>}
+            {life === 'missing' && (
+              <Pill tone="danger" className="history-mark">
+                文件夹缺失
+              </Pill>
+            )}
+            {depth > 0 && `${r.branchLabel ?? '分支'}${r.forkedAtTurn !== undefined ? ` · 第 ${r.forkedAtTurn} 轮后创建` : ''} · `}
+            {r.kind === 'workflow' ? `工作流 · ${r.workflowName}` : r.agents.map((a) => AGENT_LABELS[a]).join(' · ')}
+            {r.queued ? ` · ${r.queued} 条待发送` : ''}
+          </div>
+        </div>
+        <span className="history-time">{ago(r.updatedAt)}</span>
+        <div className="history-actions">
+          {life === 'archived' && onUnarchive && (
+            <IconButton size="sm" icon="rotate" label="恢复对话" onClick={(e) => (e.stopPropagation(), onUnarchive(r.id))} />
+          )}
+          <IconButton size="sm" icon="pencil" label="重命名" onClick={(e) => (e.stopPropagation(), setEditing(r.id), setDraft(r.title))} />
+          <IconButton size="sm" icon="trash" label="删除" onClick={(e) => (e.stopPropagation(), setDeleting(r))} />
+        </div>
+      </div>
+    );
+  };
+
+  const renderGroup = ([ws, all]: [string, RunSummary[]]): React.JSX.Element => {
+    const searching = !!q.trim();
+    const tree = groupProjectTree(all, activeId);
+    // 搜索时不折叠；否则闲置 / 归档的对话收进“较早”
+    const recent = searching ? [...tree.recent, ...tree.older] : tree.recent;
+    const open = expanded[ws] || searching;
+    const shown = open ? recent : recent.slice(0, 5);
+    const showOlder = !searching && tree.older.length > 0;
+    const olderShown = !!olderOpen[ws];
+    const missingAll = tree.missing > 0 && tree.missing === all.length;
+    return (
+      <div key={ws} className={`history-group ${missingAll ? 'is-missing' : ''}`}>
+        <div className="history-project" title={isRemote(ws) ? `${hostLabel(hosts, hostOf(ws))}：${parseWorkspace(ws).path}` : ws}>
+          <Icon name="folder" size={14} className="history-folder" />
+          <span className="history-project-name">{baseName(ws)}</span>
+          {tree.missing > 0 && onRelocate && (
+            <IconButton
+              size="sm"
+              icon="search"
+              className="history-project-relocate"
+              label="找不到项目文件夹：重新定位文件夹"
+              onClick={() => onRelocate(ws)}
+            />
+          )}
+          <IconButton
+            size="sm"
+            icon="compose"
+            className="history-project-new"
+            label={`在「${baseName(ws)}」中新建对话`}
+            onClick={() => onNew(ws)}
+          />
+        </div>
+        {tree.missing > 0 && (
+          <div className="history-project-missing">
+            <Icon name="alert" size={12} /> 找不到项目文件夹
+            {onRelocate && (
+              <Button variant="link" onClick={() => onRelocate(ws)}>
+                重新定位
+              </Button>
+            )}
+          </div>
+        )}
+        {all.length === 0 && (
+          <div className="history-project-empty">
+            暂无对话
+            <Button variant="link" onClick={() => onRemoveProject(ws)}>
+              移除
+            </Button>
+          </div>
+        )}
+        {flattenForest(shown).map((n) => renderItem(n))}
+        {recent.length > 5 && !searching && (
+          <Button variant="link" className="history-more" onClick={() => setExpanded({ ...expanded, [ws]: !open })}>
+            {open ? '收起' : `展开显示（还有 ${recent.length - 5} 条）`}
+          </Button>
+        )}
+        {showOlder && (
+          <>
+            <button
+              type="button"
+              className={`history-older ${olderShown ? 'is-open' : ''}`}
+              aria-expanded={olderShown}
+              onClick={() => setOlderOpen({ ...olderOpen, [ws]: !olderShown })}
+            >
+              <Icon name="chevron" size={12} />
+              较早（{flattenForest(tree.older).length}）
+            </button>
+            {olderShown && flattenForest(tree.older).map((n) => renderItem(n))}
+          </>
+        )}
+      </div>
+    );
+    };
 
   return (
     <section className="history">
@@ -74,94 +241,47 @@ export function HistorySidebar({ runs, activeId, onSelect, onNew, onNewProject, 
           <div className="muted history-empty">还没有运行记录。在下方输入框描述需求，或到画布中运行工作流。</div>
         )}
         {runs.length > 0 && groups.length === 0 && <div className="muted history-empty">没有匹配的记录</div>}
-        {groups.map(([ws, all]) => {
-          const open = expanded[ws] || !!q.trim();
-          const items = open ? all : all.slice(0, 5);
-          return (
-            <div key={ws} className="history-group">
-              <div className="history-project" title={ws}>
-                <Icon name="folder" size={14} className="history-folder" />
-                <span className="history-project-name">{baseName(ws)}</span>
-                <IconButton
-                  size="sm"
-                  icon="compose"
-                  className="history-project-new"
-                  label={`在「${baseName(ws)}」中新建对话`}
-                  onClick={() => onNew(ws)}
-                />
-              </div>
-              {all.length === 0 && (
-                <div className="history-project-empty">
-                  暂无对话
-                  <Button variant="link" onClick={() => onRemoveProject(ws)}>
-                    移除
-                  </Button>
+        {showDevices
+          ? devices.map(([h, gs]) => {
+              const st = connState(statuses[h]);
+              const collapsed = !!collapsedHosts[h] && !q.trim();
+              return (
+                <div key={h} className={`history-device ${h === LOCAL_HOST ? 'is-local' : 'is-remote'}`}>
+                  <button
+                    type="button"
+                    className={`history-device-head ${collapsed ? '' : 'is-open'}`}
+                    aria-expanded={!collapsed}
+                    title={h === LOCAL_HOST ? 'Agent 在此计算机上运行的对话' : `${hostLabel(hosts, h)} · ${CONN_LABELS[st]}`}
+                    onClick={() => setCollapsedHosts({ ...collapsedHosts, [h]: !collapsed })}
+                  >
+                    <Icon name="chevron" size={11} className="history-device-caret" />
+                    <Icon name={h === LOCAL_HOST ? 'monitor' : 'server'} size={13} />
+                    <span className="history-device-name">{hostLabel(hosts, h)}</span>
+                    {h !== LOCAL_HOST && <StatusDot tone={CONN_TONES[st]} title={CONN_LABELS[st]} />}
+                  </button>
+                  {!collapsed && (gs.length ? gs.map(renderGroup) : <div className="history-project-empty">暂无项目</div>)}
                 </div>
-              )}
-              {items.map((r) => (
-                <div
-                  key={r.id}
-                  className={`history-item ${r.id === activeId ? 'active' : ''}`}
-                  onClick={() => onSelect(r.id)}
-                  onDoubleClick={() => (setEditing(r.id), setDraft(r.title))}
-                  title={`${r.workflowName} · ${STATUS_LABEL[r.status]}`}
-                >
-                  <StatusDot tone={runTone(r.status)} pulse={r.status === 'running'} />
-                  <div className="history-text">
-                    {editing === r.id ? (
-                      <input
-                        autoFocus
-                        className="history-rename"
-                        value={draft}
-                        onChange={(e) => setDraft(e.target.value)}
-                        onClick={(e) => e.stopPropagation()}
-                        onBlur={() => commit(r.id)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') commit(r.id);
-                          if (e.key === 'Escape') setEditing(null);
-                        }}
-                      />
-                    ) : (
-                      <div className="history-title">{r.title}</div>
-                    )}
-                    <div className="history-meta">
-                      {r.kind === 'workflow'
-                        ? `工作流 · ${r.workflowName}`
-                        : r.agents.map((a) => AGENT_LABELS[a]).join(' · ')}
-                    </div>
-                  </div>
-                  <span className="history-time">{ago(r.updatedAt)}</span>
-                  <div className="history-actions">
-                    <IconButton
-                      size="sm"
-                      icon="pencil"
-                      label="重命名"
-                      onClick={(e) => (e.stopPropagation(), setEditing(r.id), setDraft(r.title))}
-                    />
-                    <IconButton
-                      size="sm"
-                      icon="trash"
-                      label="删除"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        if (
-                          confirm(`删除「${r.title}」的运行记录？此操作不可恢复（不会删除各 Agent 自己的原生会话）。`)
-                        )
-                          onDelete(r.id);
-                      }}
-                    />
-                  </div>
-                </div>
-              ))}
-              {all.length > 5 && !q.trim() && (
-                <Button variant="link" className="history-more" onClick={() => setExpanded({ ...expanded, [ws]: !open })}>
-                  {open ? '收起' : `展开显示（还有 ${all.length - 5} 条）`}
-                </Button>
-              )}
-            </div>
-          );
-        })}
+              );
+            })
+          : groups.map(renderGroup)}
       </div>
+      {showTrash && (
+        <button type="button" className="history-trash" onClick={() => setTrashOpen(true)}>
+          <Icon name="trash" size={13} /> 回收站
+        </button>
+      )}
+      {deleting && (
+        <DeleteRunDialog
+          run={deleting}
+          branches={descendants(runs, deleting.id)}
+          onCancel={() => setDeleting(null)}
+          onConfirm={(withBranches) => {
+            onDelete(deleting.id, withBranches);
+            setDeleting(null);
+          }}
+        />
+      )}
+      {trashOpen && <TrashDialog onClose={() => setTrashOpen(false)} />}
     </section>
   );
 }

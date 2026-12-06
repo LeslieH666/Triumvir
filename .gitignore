@@ -1,6 +1,21 @@
+# 依赖与构建产物
 node_modules/
 out/
 dist/
-.DS_Store
-*.log
+*.tsbuildinfo
+
+# 本机测试与运行数据
 .win-test/
+.triumvir/
+coverage/
+
+# 系统与编辑器
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# 日志与本地环境
+*.log
+.env
+.env.*

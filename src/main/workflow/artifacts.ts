@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import type { FileChange } from '@shared/types';
+import type { Workspace } from '../workspace/types';
 
 /**
  * 工作区快照：每轮开始和结束各拍一次，比较得出本轮新增 / 修改 / 删除的文件。
@@ -8,7 +9,7 @@ import type { FileChange } from '@shared/types';
  */
 export type Snapshot = Map<string, { size: number; mtime: number }>;
 
-const SKIP = new Set(['node_modules', '.git', '.hg', '.svn', '.venv', 'venv', '__pycache__', '.next', '.turbo', '.cache', '.DS_Store']);
+export const SKIP = new Set(['node_modules', '.git', '.hg', '.svn', '.venv', 'venv', '__pycache__', '.next', '.turbo', '.cache', '.DS_Store', '.triumvir']);
 const MAX_FILES = 20000;
 const MAX_LINE_COUNT_BYTES = 2 * 1024 * 1024;
 
@@ -52,16 +53,42 @@ export function diffSnapshots(root: string, before: Snapshot, after: Snapshot): 
   return changes.sort((a, b) => a.path.localeCompare(b.path));
 }
 
+function countLinesFromBuffer(buf: Buffer): number | undefined {
+  // 含 NUL 视为二进制
+  if (buf.subarray(0, 8000).includes(0)) return undefined;
+  let n = 0;
+  for (const b of buf) if (b === 10) n++;
+  return buf.length && buf[buf.length - 1] !== 10 ? n + 1 : n;
+}
+
 function countLines(file: string, size: number): number | undefined {
   if (size > MAX_LINE_COUNT_BYTES) return undefined;
   try {
-    const buf = readFileSync(file);
-    // 含 NUL 视为二进制
-    if (buf.subarray(0, 8000).includes(0)) return undefined;
-    let n = 0;
-    for (const b of buf) if (b === 10) n++;
-    return buf.length && buf[buf.length - 1] !== 10 ? n + 1 : n;
+    return countLinesFromBuffer(readFileSync(file));
   } catch {
     return undefined;
   }
+}
+
+/** 经 Workspace 抽象计算前后快照差异（本机与远程统一） */
+export async function diffSnapshotsWs(ws: Workspace, before: Snapshot, after: Snapshot): Promise<FileChange[]> {
+  if (ws.host === 'local') {
+    return diffSnapshots(ws.rootPath, before, after);
+  }
+  const changes: FileChange[] = [];
+  for (const [p, cur] of after) {
+    const prev = before.get(p);
+    if (prev && prev.size === cur.size && prev.mtime === cur.mtime) continue;
+    let lines: number | undefined;
+    if (cur.size <= MAX_LINE_COUNT_BYTES) {
+      try {
+        lines = countLinesFromBuffer(await ws.readFile(p));
+      } catch {
+        lines = undefined;
+      }
+    }
+    changes.push({ path: p, status: prev ? 'modified' : 'added', lines });
+  }
+  for (const p of before.keys()) if (!after.has(p)) changes.push({ path: p, status: 'deleted' });
+  return changes.sort((a, b) => a.path.localeCompare(b.path));
 }

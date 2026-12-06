@@ -1,21 +1,29 @@
-import type { McpServerConfig } from '@anthropic-ai/claude-agent-sdk';
 import type { AgentEvent, AgentHealth, AgentId, PermissionMode, TaskSpec } from '@shared/types';
 
 export interface RunContext {
   /** 平台本地 MCP 服务地址，Agent 通过它读写共享上下文 */
   mcpUrl: string;
+  /** 统筹模式下的 HTTP team MCP 地址（/mcp/<token>/<runId>/team） */
+  teamMcpUrl?: string;
   signal: AbortSignal;
   /** 需要批准的工具调用交给界面上的用户决定；未提供时一律拒绝 */
-  requestPermission?(tool: string, input: Record<string, unknown>): Promise<boolean>;
+  requestPermission?(
+    tool: string,
+    input: Record<string, unknown>,
+    meta?: { requestId: string; expiresAt?: number },
+  ): Promise<boolean>;
   /** 权限审批模式；决定各家原生的沙箱 / 放行级别（逐条审批仍走 requestPermission） */
   permissionMode?: PermissionMode;
-  /** 仅 Claude 使用：总负责人模式下的额外配置 */
-  claude?: {
-    systemPromptAppend?: string;
-    mcpServers?: Record<string, McpServerConfig>;
-    /** 不在提示词前附加协作说明（已在系统提示词中说明） */
-    skipPreamble?: boolean;
-  };
+  /** 统筹附加的系统提示词（Claude 走 systemPrompt.append；Codex 拼入提示词前部） */
+  systemPromptAppend?: string;
+  /** 不在提示词前附加通用协作说明（已在系统提示词中说明） */
+  skipPreamble?: boolean;
+  /** 远程执行专用：任务唯一键、工作区锁归属者、已落盘序号回调、权限远端同步与任务结束通知 */
+  remoteRunKey?: string;
+  remoteLockOwner?: string;
+  onRemoteProgress?: (runKey: string, seq: number) => void;
+  onRemoteRunDone?: (runKey: string) => void;
+  onRemotePermissionResolved?: (requestId: string, allow: boolean, expired: boolean) => void;
 }
 
 export interface AgentAdapter {
@@ -23,6 +31,19 @@ export interface AgentAdapter {
   health(): Promise<AgentHealth>;
   /** 执行一个任务，流式产出统一事件；最后一个事件应为 done（或抛错） */
   run(task: TaskSpec, ctx: RunContext): AsyncIterable<AgentEvent>;
+}
+
+/** 结构化原生会话失效错误：仅在明确确认目标会话/线程不存在且尚未接受任务时抛出（评审 #10） */
+export class SessionNotFoundError extends Error {
+  readonly code = 'SESSION_NOT_FOUND' as const;
+  constructor(
+    readonly agent: AgentId,
+    readonly sessionId: string,
+    detail: string,
+  ) {
+    super(detail);
+    this.name = 'SessionNotFoundError';
+  }
 }
 
 /** 给所有 Agent 的统一协作说明，附加在提示词前 */

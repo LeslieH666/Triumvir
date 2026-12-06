@@ -37,6 +37,8 @@ input:focus, textarea:focus, select:focus { outline: none; border-color: var(--a
 input::placeholder, textarea::placeholder { color: var(--text-3); }
 textarea { resize: vertical; line-height: 1.55; }
 select { padding-right: 6px; cursor: pointer; }
+/* 复选框 / 单选框保持原生尺寸（不继承上面的 width: 100%），与文字同行 */
+input[type='checkbox'], input[type='radio'] { width: auto; padding: 0; flex: none; accent-color: var(--accent); cursor: pointer; }
 select:disabled { opacity: 0.55; cursor: default; }
 
 /* ---------- 色调（Pill / Dot / Banner / ActionCard 共用） ---------- */
@@ -98,7 +100,7 @@ select:disabled { opacity: 0.55; cursor: default; }
 /* ---------- Segmented ---------- */
 .ui-segmented { display: inline-flex; background: var(--bg-sunken); border: 1px solid var(--border); border-radius: var(--radius-md); padding: 2px; gap: 2px; }
 .ui-segmented.is-stretch { display: flex; }
-.ui-segmented.is-stretch > button { flex: 1; }
+.ui-segmented.is-stretch > button { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .ui-segmented > button {
   display: inline-flex; align-items: center; justify-content: center; gap: 5px; white-space: nowrap;
   color: var(--text-2); border-radius: var(--radius-sm); transition: background var(--dur) var(--ease), color var(--dur) var(--ease);
@@ -209,3 +211,18 @@ button.ui-chip:disabled { cursor: default; }
 .gallery-icons { display: flex; flex-wrap: wrap; gap: 4px; color: var(--text-2); }
 .gallery-icons > span { width: 30px; height: 30px; display: inline-flex; align-items: center; justify-content: center; border-radius: var(--radius-sm); background: var(--bg-sunken); }
 .gallery-artifact .artifact-card { margin: 0; }
+
+/* ---------------- Dialog ---------------- */
+.ui-dialog-backdrop {
+  position: fixed; inset: 0; z-index: 100; display: flex; align-items: center; justify-content: center;
+  background: color-mix(in srgb, #000 32%, transparent); padding: 24px;
+}
+.ui-dialog {
+  max-width: 100%; max-height: calc(100vh - 48px); display: flex; flex-direction: column;
+  background: var(--bg-elev); color: var(--text); border: 1px solid var(--border);
+  border-radius: var(--radius-lg); box-shadow: var(--shadow-lg);
+}
+.ui-dialog-head { display: flex; align-items: center; gap: 8px; padding: 14px 16px 6px; }
+.ui-dialog-title { flex: 1; font-weight: 600; }
+.ui-dialog-body { padding: 6px 16px 12px; overflow: auto; display: flex; flex-direction: column; gap: 10px; font-size: var(--text-sm); }
+.ui-dialog-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 10px 16px 14px; border-top: 1px solid var(--border); }
