@@ -99,6 +99,9 @@ describe('更新卡片', () => {
     expect(screen.getByText('无法连接更新来源')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: '重试' }));
     expect(h.onCheck).toHaveBeenCalledTimes(2);
+    // status.error 与 IPC error 相同时只显示一次
+    rerender(<UpdateCardView status={st('error', { error: '已下载的更新无法使用，请重新下载后再试。' })} error="已下载的更新无法使用，请重新下载后再试。" {...h} />);
+    expect(screen.getAllByText('已下载的更新无法使用，请重新下载后再试。')).toHaveLength(1);
   });
 
   it('unsupported：说明开发模式不支持更新，检查按钮不可点', () => {

@@ -2,6 +2,23 @@ import { createHash } from 'node:crypto';
 import { createReadStream, lstatSync, readdirSync, readlinkSync } from 'node:fs';
 import { join, posix } from 'node:path';
 
+export const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
+export function isValidSha256Hex(value: unknown): value is string {
+  return typeof value === 'string' && SHA256_HEX_RE.test(value);
+}
+
+export const MAC_INVALID_MANIFEST_ERROR =
+  '此更新包含无效的文件或目录，当前版本已保留。请从官方发布页下载最新版。';
+
+export function assertValidSha256Hex(value: unknown, context: string): string {
+  if (!isValidSha256Hex(value)) {
+    console.error(`[update][manifest] 非法 SHA-256 摘要 (${context}): ${String(value)}`);
+    throw new Error(MAC_INVALID_MANIFEST_ERROR, { cause: `invalid sha256 at ${context}` });
+  }
+  return value;
+}
+
 export interface MacFileEntry {
   /** 省略或 'file' 为普通文件；'symlink' 为符号链接 */
   type?: 'file' | 'symlink';
@@ -155,9 +172,10 @@ export function diffMacManifests(
 
   const recordBlob = (path: string, entry: MacFileEntry): void => {
     if (isSymlinkEntry(entry)) return;
-    if (!blobMap.has(entry.sha256)) {
-      blobMap.set(entry.sha256, {
-        sha256: entry.sha256,
+    const sha256 = assertValidSha256Hex(entry.sha256, `file:${path}`);
+    if (!blobMap.has(sha256)) {
+      blobMap.set(sha256, {
+        sha256,
         size: entry.size,
         samplePath: path,
       });
@@ -165,6 +183,7 @@ export function diffMacManifests(
   };
 
   for (const [path, tgt] of Object.entries(targetFiles)) {
+    assertValidSha256Hex(tgt.sha256, `manifest:${path}`);
     const cur = currentFiles[path];
     if (!cur) {
       added.push({ path, entry: tgt });

@@ -1,4 +1,4 @@
-import { createHash, type Hash } from 'node:crypto';
+import { createHash, randomUUID, type Hash } from 'node:crypto';
 import { once } from 'node:events';
 import {
   createReadStream,
@@ -122,13 +122,30 @@ class IdleTimeoutError extends Error {
   }
 }
 
+export class UpdateCancelledError extends Error {
+  constructor(message = '更新任务已取消') {
+    super(message);
+    this.name = 'UpdateCancelledError';
+  }
+}
+
+export function isUpdateCancelledError(err: unknown): boolean {
+  return err instanceof UpdateCancelledError || (err instanceof Error && err.name === 'UpdateCancelledError');
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new UpdateCancelledError();
+  }
+}
+
 /**
  * 将底层 fetch / Node 网络异常或 electron-updater 英文错误映射为中文提示，
  * 并在日志中保留原始错误信息用于排障。
  */
 export function mapNetworkErrorMessage(err: unknown, isGithub: boolean, context?: string): string {
-  if (err instanceof HttpStatusError) {
-    return err.message;
+  if (err instanceof HttpStatusError || isUpdateCancelledError(err)) {
+    return err instanceof Error ? err.message : String(err);
   }
 
   const rawMsg = err instanceof Error ? err.message : String(err);
@@ -181,7 +198,9 @@ export function mapNetworkErrorMessage(err: unknown, isGithub: boolean, context?
 }
 
 function wrapNetworkError(err: unknown, isGithub: boolean, context: string): Error {
-  if (err instanceof HttpStatusError) return err;
+  if (err instanceof HttpStatusError || isUpdateCancelledError(err)) {
+    return err instanceof Error ? err : new UpdateCancelledError();
+  }
   const mapped = mapNetworkErrorMessage(err, isGithub, context);
   if (err instanceof Error && mapped === err.message) {
     return err;
@@ -676,10 +695,24 @@ export class UpdateSourceClient {
   private async fetchWithIdleTimeout(
     url: string,
     headers: Record<string, string> | undefined,
+    externalSignal?: AbortSignal,
   ): Promise<{ res: Response; touch: () => void; clear: () => void; isTimedOut: () => boolean }> {
+    throwIfAborted(externalSignal);
     const controller = new AbortController();
     let timedOut = false;
+    let cancelledByExternal = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const onExternalAbort = (): void => {
+      cancelledByExternal = true;
+      controller.abort(new UpdateCancelledError());
+    };
+    externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
+    if (externalSignal?.aborted) {
+      onExternalAbort();
+      externalSignal.removeEventListener('abort', onExternalAbort);
+      throw new UpdateCancelledError();
+    }
 
     const arm = (ms: number): void => {
       if (timer) clearTimeout(timer);
@@ -695,6 +728,7 @@ export class UpdateSourceClient {
         clearTimeout(timer);
         timer = null;
       }
+      externalSignal?.removeEventListener('abort', onExternalAbort);
     };
 
     arm(this.timeoutMs);
@@ -713,6 +747,9 @@ export class UpdateSourceClient {
       };
     } catch (err) {
       clear();
+      if (cancelledByExternal || externalSignal?.aborted) {
+        throw new UpdateCancelledError();
+      }
       if (timedOut) {
         throw new IdleTimeoutError();
       }
@@ -728,11 +765,13 @@ export class UpdateSourceClient {
     destPath: string,
     expectedSha256: string,
     onBytes?: (bytes: number) => void,
+    signal?: AbortSignal,
   ): Promise<void> {
+    throwIfAborted(signal);
     const safeRel = assertSafeRelPath(relPath);
     const normalizedExpected = expectedSha256.toLowerCase();
     mkdirSync(dirname(destPath), { recursive: true });
-    const partPath = `${destPath}.part.${process.pid}`;
+    const partPath = `${destPath}.part.${process.pid}.${randomUUID().slice(0, 8)}`;
 
     const target = this.describe();
     if (target.kind === 'local') {
@@ -744,7 +783,7 @@ export class UpdateSourceClient {
       if (!existsSync(full)) {
         throw new Error(`缺少更新文件: ${full}`);
       }
-      await this.streamAndVerify(createReadStream(full), partPath, destPath, normalizedExpected, onBytes);
+      await this.streamAndVerify(createReadStream(full), partPath, destPath, normalizedExpected, onBytes, signal);
       return;
     }
 
@@ -752,14 +791,16 @@ export class UpdateSourceClient {
     const url = isGithub
       ? await this.resolveGithubRelUrl(safeRel, target.owner, target.repo)
       : `${target.baseUrl}/${safeRel}`;
+    throwIfAborted(signal);
     const headers = isGithub ? this.githubDownloadHeaders() : undefined;
     let maxReported = 0;
 
     await this.withRetry(async () => {
+      throwIfAborted(signal);
       let attemptBytes = 0;
       let handle: { res: Response; touch: () => void; clear: () => void; isTimedOut: () => boolean } | null = null;
       try {
-        handle = await this.fetchWithIdleTimeout(url, headers);
+        handle = await this.fetchWithIdleTimeout(url, headers, signal);
         const { res, touch } = handle;
         if (isGithub) this.checkGithubRateLimit(res.status);
         if (res.status === 404) {
@@ -783,8 +824,12 @@ export class UpdateSourceClient {
               onBytes?.(inc);
             }
           },
+          signal,
         );
       } catch (err) {
+        if (signal?.aborted || isUpdateCancelledError(err)) {
+          throw new UpdateCancelledError();
+        }
         if (handle?.isTimedOut()) {
           throw wrapNetworkError(new IdleTimeoutError(), isGithub, `fetchVerifiedFile(${safeRel})`);
         }
@@ -792,7 +837,7 @@ export class UpdateSourceClient {
       } finally {
         handle?.clear();
       }
-    });
+    }, signal);
   }
 
   /**
@@ -803,8 +848,10 @@ export class UpdateSourceClient {
   async fetchVerifiedBlobsFromPacks(
     requests: PackBlobRequest[],
     onBytes?: (bytes: number) => void,
+    signal?: AbortSignal,
   ): Promise<void> {
     if (requests.length === 0) return;
+    throwIfAborted(signal);
 
     const target = this.describe();
     if (target.kind !== 'github') {
@@ -813,6 +860,7 @@ export class UpdateSourceClient {
 
     const nonEmpty: PackBlobRequest[] = [];
     for (const req of requests) {
+      throwIfAborted(signal);
       const expected = req.sha256.toLowerCase();
       if (
         !Number.isSafeInteger(req.location.offset) ||
@@ -831,7 +879,7 @@ export class UpdateSourceClient {
           throw new Error(`文件 SHA-256 校验失败（空文件期望 ${expected.slice(0, 12)}…）`);
         }
         mkdirSync(dirname(req.destPath), { recursive: true });
-        const partPath = `${req.destPath}.part.${process.pid}`;
+        const partPath = `${req.destPath}.part.${process.pid}.${randomUUID().slice(0, 8)}`;
         rmSync(partPath, { force: true });
         try {
           writeFileSync(partPath, Buffer.alloc(0));
@@ -861,17 +909,20 @@ export class UpdateSourceClient {
     const reportedBySha = new Map<string, number>();
 
     for (const group of groups.values()) {
+      throwIfAborted(signal);
       const url = this.githubAssetUrlForTag(target.owner, target.repo, group.tag, group.asset);
       const ranges = mergePackRanges(group.items);
       const completed = new Set<string>();
 
       for (let i = 0; i < ranges.length; i++) {
+        throwIfAborted(signal);
         const range = ranges[i];
         const remainingInRange = range.items.filter((it) => !completed.has(it.sha256));
         if (remainingInRange.length === 0) continue;
 
         let consumedWholeAsset = false;
         await this.withRetry(async () => {
+          throwIfAborted(signal);
           const pendingForRange = range.items.filter((it) => !completed.has(it.sha256));
           if (pendingForRange.length === 0) return;
 
@@ -883,6 +934,7 @@ export class UpdateSourceClient {
             handle = await this.fetchWithIdleTimeout(
               url,
               this.githubDownloadHeaders({ range: `bytes=${start}-${end}` }),
+              signal,
             );
             const { res, touch } = handle;
             this.checkGithubRateLimit(res.status);
@@ -908,6 +960,7 @@ export class UpdateSourceClient {
                 reportedBySha,
                 touch,
                 onBytes,
+                signal,
               );
             } else {
               // 200 兜底：服务端忽略 Range，流式读取整个 asset 并一次性切出本组剩余所有 blob
@@ -922,10 +975,14 @@ export class UpdateSourceClient {
                 reportedBySha,
                 touch,
                 onBytes,
+                signal,
               );
               consumedWholeAsset = true;
             }
           } catch (err) {
+            if (signal?.aborted || isUpdateCancelledError(err)) {
+              throw new UpdateCancelledError();
+            }
             if (handle?.isTimedOut()) {
               throw wrapNetworkError(new IdleTimeoutError(), true, `pack(${group.tag}/${group.asset})`);
             }
@@ -933,7 +990,7 @@ export class UpdateSourceClient {
           } finally {
             handle?.clear();
           }
-        });
+        }, signal);
 
         if (consumedWholeAsset) {
           break;
@@ -950,6 +1007,7 @@ export class UpdateSourceClient {
     reportedBySha: Map<string, number>,
     onDataActivity: () => void,
     onBytes?: (bytes: number) => void,
+    signal?: AbortSignal,
   ): Promise<void> {
     const sorted = [...items].sort((a, b) => a.location.offset - b.location.offset);
     let nextIdx = 0;
@@ -958,6 +1016,7 @@ export class UpdateSourceClient {
 
     try {
       for await (const rawChunk of input) {
+        throwIfAborted(signal);
         onDataActivity();
         const chunk = Buffer.isBuffer(rawChunk)
           ? rawChunk
@@ -976,7 +1035,7 @@ export class UpdateSourceClient {
             throw new Error('GitHub 返回的内容缺少所需的更新文件');
           }
           mkdirSync(dirname(req.destPath), { recursive: true });
-          const partPath = `${req.destPath}.part.${process.pid}.${nextIdx}`;
+          const partPath = `${req.destPath}.part.${process.pid}.${randomUUID().slice(0, 8)}.${nextIdx}`;
           rmSync(partPath, { force: true });
           const stream = createWriteStream(partPath);
           const writer: ActiveBlobWriter = {
@@ -1065,7 +1124,9 @@ export class UpdateSourceClient {
     destPath: string,
     expectedSha256: string,
     onBytes?: (bytes: number) => void,
+    signal?: AbortSignal,
   ): Promise<void> {
+    throwIfAborted(signal);
     const hash = createHash('sha256');
     rmSync(partPath, { force: true });
     const out = createWriteStream(partPath);
@@ -1080,7 +1141,12 @@ export class UpdateSourceClient {
     });
 
     try {
-      await pipeline(input, out);
+      if (signal) {
+        await pipeline(input, out, { signal });
+      } else {
+        await pipeline(input, out);
+      }
+      throwIfAborted(signal);
       const actual = hash.digest('hex').toLowerCase();
       if (actual !== expectedSha256) {
         throw new Error(
@@ -1095,23 +1161,31 @@ export class UpdateSourceClient {
       } catch {
         // 清理异常不能覆盖原始错误
       }
+      if (signal?.aborted) {
+        throw new UpdateCancelledError();
+      }
       throw err;
     }
   }
 
-  private async withRetry<T>(fn: () => Promise<T>): Promise<T> {
+  private async withRetry<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     let lastErr: unknown;
     for (let attempt = 0; attempt <= this.retries; attempt++) {
+      throwIfAborted(signal);
       try {
         return await fn();
       } catch (err) {
         lastErr = err;
+        if (signal?.aborted || isUpdateCancelledError(err)) {
+          throw new UpdateCancelledError();
+        }
         // 4xx（如 404 / 403 / 429）不重试
         if (err instanceof HttpStatusError && err.status >= 400 && err.status < 500) {
           throw err;
         }
         if (attempt < this.retries) {
           await new Promise((r) => setTimeout(r, this.retryDelayMs * (attempt + 1)));
+          throwIfAborted(signal);
           continue;
         }
       }

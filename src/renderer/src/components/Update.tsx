@@ -276,7 +276,7 @@ export function UpdateCardView({
 
       {phase === 'ready' && <div className="update-note small">重启后完成更新。运行中的任务会在重启前请你确认。</div>}
       {phase === 'error' && status?.error && <div className="update-error small">{status.error}</div>}
-      {error && <div className="update-error small">{error}</div>}
+      {error && error !== (phase === 'error' ? status?.error : undefined) && <div className="update-error small">{error}</div>}
       {!unsupported && !hasNew && status?.checkedAt ? <div className="muted small">上次检查：{time(status.checkedAt)}</div> : null}
 
       <div className="update-actions">
