@@ -84,3 +84,7 @@ src/
 3. 工作流列表/新建/删除；运行历史持久化
 4. 节点级配置：模型、权限模式、超时、重试
 5. 用量与成本统计（Claude 结果里的 `total_cost_usd`、Codex 的 `usage`）
+
+## 许可证
+
+本项目以 [MIT 许可证](LICENSE) 开源。依赖的第三方库（如 `@anthropic-ai/claude-agent-sdk`、`@openai/codex-sdk`）遵循各自的许可证条款。
