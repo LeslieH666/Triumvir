@@ -3,12 +3,15 @@
  * Triumvir 发布脚本（npm run release）
  *
  * 用法：
- *   npm run release -- [--channel stable|beta] [--platform mac|win|all] [--github] [--dry-run] [--notes "..."]
+ *   npm run release -- [--channel stable|beta] [--platform mac|win|all] [--github] [--dry-run] [--skip-notarize] [--notes "..."]
  *
  * 环境变量：
- *   TRIUMVIR_RELEASE_DIR  覆盖发布目录（默认 ~/TriumvirReleases）
- *   TRIUMVIR_GITHUB_REPO  覆盖 GitHub 仓库（默认 LeslieH666/Triumvir）
- *   GITHUB_TOKEN          可选，读取 GitHub Releases 列表时提高限额
+ *   TRIUMVIR_RELEASE_DIR     覆盖发布目录（默认 ~/TriumvirReleases）
+ *   TRIUMVIR_GITHUB_REPO     覆盖 GitHub 仓库（默认 LeslieH666/Triumvir）
+ *   GITHUB_TOKEN             可选，读取 GitHub Releases 列表时提高限额
+ *   TRIUMVIR_SIGN_IDENTITY   可选，macOS Developer ID 签名身份（默认 Leslie Huang (BD89BV2WDJ)，缺失时退回 ad-hoc）
+ *   TRIUMVIR_NOTARY_PROFILE  可选，notarytool 钥匙串 profile（默认 triumvir-notary）
+ *   TRIUMVIR_SKIP_NOTARIZE   设为 1 时跳过 macOS Apple 公证
  */
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -33,6 +36,16 @@ import {
 import { homedir } from 'node:os';
 import { basename, dirname, join, posix, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  adHocSignApp,
+  findMacSignIdentity,
+  getElectronBuilderNoSignConfig,
+  getNotaryProfile,
+  notarizeAndStapleApp,
+  shouldSkipNotarize,
+  signAndNotarizeDmg,
+  signAppWithDeveloperId,
+} from './mac-sign.mjs';
 
 const ROOT = resolve(import.meta.dirname, '..');
 const LSREGISTER =
@@ -182,6 +195,7 @@ export function parseArgs(argv, defaultPlatform = process.platform === 'darwin' 
   let notes;
   let github = false;
   let dryRun = false;
+  let skipNotarize = false;
   let repo = process.env.TRIUMVIR_GITHUB_REPO?.trim() || DEFAULT_GITHUB_REPO;
 
   for (let i = 0; i < argv.length; i++) {
@@ -207,6 +221,8 @@ export function parseArgs(argv, defaultPlatform = process.platform === 'darwin' 
       github = true;
     } else if (arg === '--dry-run') {
       dryRun = true;
+    } else if (arg === '--skip-notarize') {
+      skipNotarize = true;
     } else if (arg === '--repo') {
       repo = requireOptionValue(argv, i, arg);
       i++;
@@ -215,7 +231,7 @@ export function parseArgs(argv, defaultPlatform = process.platform === 'darwin' 
       if (!repo) throw new Error('参数 --repo 缺少值');
     } else if (arg === '--help' || arg === '-h') {
       console.log(
-        '用法: npm run release -- [--channel stable|beta] [--platform mac|win|all] [--github] [--dry-run] [--notes "..."]',
+        '用法: npm run release -- [--channel stable|beta] [--platform mac|win|all] [--github] [--dry-run] [--skip-notarize] [--notes "..."]',
       );
       process.exit(0);
     } else {
@@ -240,7 +256,7 @@ export function parseArgs(argv, defaultPlatform = process.platform === 'darwin' 
   if (github && !GITHUB_REPO_RE.test(String(repo))) {
     throw new Error(`无效 GitHub 仓库: ${repo}（应为 owner/repo）`);
   }
-  return { channel, platform, notes, github, dryRun, repo };
+  return { channel, platform, notes, github, dryRun, repo, skipNotarize };
 }
 
 /**
@@ -860,10 +876,15 @@ async function releaseMac({
   github,
   tag,
   existingBlobLocations,
+  skipNotarize = false,
 }) {
   if (process.platform !== 'darwin') {
     throw new Error('macOS 发布必须在 macOS 本机运行');
   }
+
+  const signIdentity = findMacSignIdentity();
+  const ebNoSign = getElectronBuilderNoSignConfig();
+  const skipNotarizeEffective = shouldSkipNotarize(skipNotarize);
 
   console.log(`\n▸ [macOS] 类型检查与构建 (${version})`);
   run('npm', ['run', '--silent', 'typecheck']);
@@ -872,23 +893,32 @@ async function releaseMac({
   const distDir = join(ROOT, 'dist');
   rmSync(distDir, { recursive: true, force: true });
 
-  console.log(`▸ [macOS] electron-builder --mac dir (${version})`);
-  run('npx', ['electron-builder', '--mac', 'dir', `-c.extraMetadata.version=${version}`]);
+  console.log(`▸ [macOS] electron-builder --mac dir (${version}，仅打包不签名)`);
+  run('npx', ['electron-builder', '--mac', 'dir', `-c.extraMetadata.version=${version}`, ...ebNoSign.args], {
+    env: ebNoSign.env,
+  });
 
   const builtApp = join(distDir, 'mac-arm64', 'Triumvir.app');
   if (!existsSync(builtApp)) {
     throw new Error(`未找到打包结果: ${builtApp}`);
   }
 
-  console.log('▸ [macOS] ad-hoc 签名并校验');
-  try {
-    execFileSync('xattr', ['-cr', builtApp], { stdio: 'ignore' });
-  } catch {
-    // 非致命
-  }
-  run('codesign', ['--force', '--deep', '-s', '-', builtApp]);
-  run('codesign', ['--verify', '--deep', builtApp]);
+  if (signIdentity) {
+    console.log(`▸ [macOS] Developer ID 签名与严格校验 (${signIdentity.name} / ${signIdentity.hash})`);
+    await signAppWithDeveloperId(builtApp, signIdentity.hash);
 
+    if (skipNotarizeEffective) {
+      console.log('▸ [macOS] 跳过 .app 公证（TRIUMVIR_SKIP_NOTARIZE / --skip-notarize）');
+    } else {
+      console.log(`▸ [macOS] 公证并装订 .app 票据（profile=${getNotaryProfile()}）`);
+      notarizeAndStapleApp(builtApp);
+    }
+  } else {
+    console.log('▸ [macOS] 未检测到 Developer ID，执行 ad-hoc 签名并校验');
+    adHocSignApp(builtApp);
+  }
+
+  // 在公证并装订票据完成后才扫描 manifest 与打包 blobs，保证增量更新产物与最终发布的 .app 逐字节一致
   console.log(github ? '▸ [macOS] 生成文件清单与增量 pack' : '▸ [macOS] 生成文件清单与去重 blobs');
   const { files, sourceFileBySha, fullBytes } = await scanMacApp(builtApp);
 
@@ -921,19 +951,37 @@ async function releaseMac({
   }
 
   console.log('▸ [macOS] 生成完整 DMG（供首次安装使用）');
-  run('npx', [
-    'electron-builder',
-    '--mac',
-    'dmg',
-    `--prepackaged=${builtApp}`,
-    `-c.extraMetadata.version=${version}`,
-  ]);
+  run(
+    'npx',
+    [
+      'electron-builder',
+      '--mac',
+      'dmg',
+      `--prepackaged=${builtApp}`,
+      `-c.extraMetadata.version=${version}`,
+      ...ebNoSign.args,
+    ],
+    { env: ebNoSign.env },
+  );
 
   const dmgCandidates = readdirSync(distDir).filter((f) => f.endsWith('.dmg'));
   if (dmgCandidates.length === 0) {
     throw new Error(`未在 ${distDir} 找到生成的 .dmg 文件`);
   }
   const srcDmg = join(distDir, dmgCandidates[0]);
+
+  if (signIdentity) {
+    console.log(
+      skipNotarizeEffective
+        ? '▸ [macOS] 签名 DMG（已跳过公证）'
+        : `▸ [macOS] 签名、公证、装订并校验 DMG（profile=${getNotaryProfile()}）`,
+    );
+    await signAndNotarizeDmg(srcDmg, {
+      identity: signIdentity.hash,
+      skipNotarize: skipNotarizeEffective,
+    });
+  }
+
   const dmgName = `Triumvir-${version}-arm64.dmg`;
   const outDmg = join(outDir, dmgName);
   const tmpDmg = `${outDmg}.tmp.${process.pid}`;
@@ -1132,7 +1180,9 @@ function publishToGithub({ repo, tag, channel, notes, targetCommit, stagingDir, 
 }
 
 async function main() {
-  const { channel, platform, notes: explicitNotes, github, dryRun, repo } = parseArgs(process.argv.slice(2));
+  const { channel, platform, notes: explicitNotes, github, dryRun, repo, skipNotarize } = parseArgs(
+    process.argv.slice(2),
+  );
   const releaseDir = resolve(process.env.TRIUMVIR_RELEASE_DIR?.trim() || join(homedir(), 'TriumvirReleases'));
 
   let commit = '';
@@ -1233,6 +1283,7 @@ async function main() {
       github,
       tag,
       existingBlobLocations,
+      skipNotarize,
     });
   }
   if (platform === 'win' || platform === 'all') {

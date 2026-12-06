@@ -848,6 +848,7 @@ describe('macOS pack Range 合并下载、200 兜底、空闲超时、重试进�
         source: client,
         signApp: async () => undefined,
         verifyApp: async () => undefined,
+        getAppSignatureInfo: async () => ({ kind: 'adhoc', identifier: 'app.triumvir.desktop' }),
       }),
     ).rejects.toThrow('更新清单缺少 blob 位置');
 
@@ -860,6 +861,7 @@ describe('macOS pack Range 合并下载、200 兜底、空闲超时、重试进�
       source: client,
       signApp: async () => undefined,
       verifyApp: async () => undefined,
+      getAppSignatureInfo: async () => ({ kind: 'adhoc', identifier: 'app.triumvir.desktop' }),
     });
     expect(readFileSync(join(staged, 'Contents', 'Info.plist'), 'utf8')).toBe('v2-gh');
     expect(readFileSync(join(staged, 'Contents', 'Resources', 'added.txt'), 'utf8')).toBe('new-file-from-pack');

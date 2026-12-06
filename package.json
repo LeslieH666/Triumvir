@@ -28,6 +28,7 @@
     "postinstall": "node node_modules/electron/install.js",
     "package": "npm run build && electron-builder --mac dir",
     "dist": "bash scripts/install-mac.sh",
+    "dist:mac-dmg": "node scripts/build-mac-dmg.mjs",
     "release": "node scripts/release.mjs",
     "test:win": "bash scripts/test-win.sh",
     "dist:win": "npm run build && electron-builder --win"
@@ -95,7 +96,11 @@
           ]
         }
       ],
-      "identity": null,
+      "hardenedRuntime": true,
+      "gatekeeperAssess": false,
+      "entitlements": "build/entitlements.mac.plist",
+      "entitlementsInherit": "build/entitlements.mac.plist",
+      "notarize": false,
       "darkModeSupport": true
     },
     "win": {

@@ -282,6 +282,7 @@ export async function runMacE2e(args: E2eArgs, workDir: string, envOpts: E2eEnv 
       // 不重签、不验签：保持暂存结果与清单逐字节可比，也避免对旧版做任何改动
       signApp: async () => {},
       verifyApp: async () => {},
+      getAppSignatureInfo: async () => ({ kind: 'adhoc', identifier: 'app.triumvir.desktop' }),
     });
     const fullBytes = manifest.fullBytes ?? 0;
     const pct = fullBytes > 0 ? ` (${((diff.downloadBytes / fullBytes) * 100).toFixed(1)}%)` : '';
