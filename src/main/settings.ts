@@ -304,10 +304,14 @@ export class SettingsStore {
     if (s?.channel !== 'stable' && s?.channel !== 'beta') {
       throw new Error(`未知更新通道：${String(s?.channel)}`);
     }
-    const source = typeof s.source === 'string' ? s.source.trim() : '';
-    if (source) {
-      // 校验来源格式（必须是 http(s):// 或本机绝对路径）
-      resolveSourceBase(source);
+    const rawSource = typeof s.source === 'string' ? s.source.trim() : '';
+    let source = rawSource;
+    if (rawSource) {
+      // 校验来源格式（必须是 github:owner/repo、https://github.com/owner/repo、http(s):// 或本机绝对路径）
+      const resolved = resolveSourceBase(rawSource);
+      if (resolved.kind === 'github') {
+        source = resolved.normalized;
+      }
     }
     const rawHours = Number(s.checkIntervalHours);
     const checkIntervalHours =

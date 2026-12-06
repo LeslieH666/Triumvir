@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events';
+import { rmSync } from 'node:fs';
 import { join } from 'node:path';
 import type { UpdateChannel, UpdateSettings, UpdateStatus } from '@shared/types';
 import { DEFAULT_LAN_PORT, LanReleaseServer } from './lanServer';
@@ -12,7 +13,14 @@ import {
   spawnMacSwapHelper,
 } from './macUpdater';
 import { isBetaVersion, isNewerVersion } from './semver';
-import { DEFAULT_RELEASE_DIR, UpdateSourceClient } from './source';
+import {
+  DEFAULT_RELEASE_DIR,
+  formatSourceLabel,
+  mapNetworkErrorMessage,
+  resolveSourceBase,
+  UpdateSourceClient,
+  type FetchOptions,
+} from './source';
 import { WinUpdaterDriver } from './winUpdater';
 
 const STARTUP_CHECK_DELAY_MS = 10_000;
@@ -38,10 +46,20 @@ export interface UpdateServiceDeps {
   macAppPath?: string;
   /** 局域网静态服务端口（默认 47900） */
   lanPort?: number;
+  /** 可选传递给 UpdateSourceClient 的网络/GitHub 选项（测试用） */
+  sourceClientOptions?: FetchOptions;
 }
 
-function errorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
+function isGithubSource(source?: string): boolean {
+  try {
+    return resolveSourceBase(source ?? '').kind === 'github';
+  } catch {
+    return false;
+  }
+}
+
+function errorMessage(err: unknown, source?: string): string {
+  return mapNetworkErrorMessage(err, isGithubSource(source), 'UpdateService');
 }
 
 /**
@@ -55,11 +73,15 @@ export class UpdateService extends EventEmitter {
   private intervalTimer: ReturnType<typeof setInterval> | null = null;
   private checkInFlight: Promise<UpdateStatus> | null = null;
   private downloadInFlight: Promise<UpdateStatus> | null = null;
+  /** 设置修订号：切换来源或通道时递增，丢弃旧修订号下晚到的检查/下载结果 */
+  private settingsRevision = 0;
 
   // macOS 已检查/已暂存的更新上下文
   private pendingMacPlan: {
+    revision: number;
     channel: UpdateChannel;
     source: string;
+    client: UpdateSourceClient;
     manifest: MacLatestManifest;
     diff: MacManifestDiff;
     appPath: string;
@@ -73,6 +95,7 @@ export class UpdateService extends EventEmitter {
       phase: deps.isPackaged ? 'idle' : 'unsupported',
       currentVersion: deps.currentVersion,
       channel: initialSettings.channel,
+      sourceLabel: formatSourceLabel(initialSettings.source),
     };
   }
 
@@ -90,12 +113,14 @@ export class UpdateService extends EventEmitter {
   }
 
   private publishStatus(patch: Partial<UpdateStatus>): UpdateStatus {
+    const settings = this.currentSettings();
     this.status = {
       ...this.status,
       ...patch,
       currentVersion: this.deps.currentVersion,
-      channel: this.currentSettings().channel,
+      channel: settings.channel,
       lanUrl: this.lanServer?.lanUrl,
+      sourceLabel: formatSourceLabel(settings.source),
     };
     this.emit('status', this.getStatus());
     return this.getStatus();
@@ -196,9 +221,14 @@ export class UpdateService extends EventEmitter {
     const channelChanged = prev.channel !== saved.channel;
     const sourceChanged = prev.source !== saved.source;
     if (channelChanged || sourceChanged) {
+      this.settingsRevision += 1;
       this.pendingMacPlan = null;
       this.stagedMacAppPath = null;
-      if (this.deps.isPackaged && this.status.phase !== 'downloading' && this.status.phase !== 'installing') {
+      this.checkInFlight = null;
+      if (this.status.phase !== 'installing') {
+        this.downloadInFlight = null;
+      }
+      if (this.deps.isPackaged && this.status.phase !== 'installing') {
         const switchingBetaToStable = saved.channel === 'stable' && isBetaVersion(this.deps.currentVersion);
         this.publishStatus({
           phase: switchingBetaToStable ? 'up-to-date' : 'idle',
@@ -230,13 +260,17 @@ export class UpdateService extends EventEmitter {
     }
     if (this.checkInFlight) return this.checkInFlight;
 
-    this.checkInFlight = this.doCheck().finally(() => {
-      this.checkInFlight = null;
+    const rev = this.settingsRevision;
+    const run = this.doCheck(rev).finally(() => {
+      if (this.checkInFlight === run) {
+        this.checkInFlight = null;
+      }
     });
-    return this.checkInFlight;
+    this.checkInFlight = run;
+    return run;
   }
 
-  private async doCheck(): Promise<UpdateStatus> {
+  private async doCheck(rev: number): Promise<UpdateStatus> {
     const settings = this.currentSettings();
     this.publishStatus({
       phase: 'checking',
@@ -246,16 +280,19 @@ export class UpdateService extends EventEmitter {
 
     try {
       if (this.deps.platform === 'darwin') {
-        return await this.checkMac(settings);
+        return await this.checkMac(settings, rev);
       }
       if (this.deps.platform === 'win32') {
-        return await this.checkWin(settings);
+        return await this.checkWin(settings, rev);
       }
       throw new Error(`当前平台暂不支持应用内更新: ${this.deps.platform}`);
     } catch (err) {
+      if (rev !== this.settingsRevision) {
+        return this.getStatus();
+      }
       return this.publishStatus({
         phase: 'error',
-        error: errorMessage(err),
+        error: errorMessage(err, settings.source),
         checkedAt: Date.now(),
       });
     }
@@ -276,15 +313,17 @@ export class UpdateService extends EventEmitter {
     });
   }
 
-  private async checkMac(settings: UpdateSettings): Promise<UpdateStatus> {
-    const client = new UpdateSourceClient(settings.source);
+  private async checkMac(settings: UpdateSettings, rev: number): Promise<UpdateStatus> {
+    const client = new UpdateSourceClient(settings.source, this.deps.sourceClientOptions);
     const manifest = await client.readJson<MacLatestManifest>(`${settings.channel}/latest-mac.json`);
+    if (rev !== this.settingsRevision) return this.getStatus();
     if (!manifest?.version || !manifest.files) {
-      throw new Error('更新清单格式无效（缺少 version 或 files）');
+      throw new Error('更新清单缺少版本号或文件列表');
     }
 
     // 不提示降级
     if (!isNewerVersion(manifest.version, this.deps.currentVersion)) {
+      if (rev !== this.settingsRevision) return this.getStatus();
       this.pendingMacPlan = null;
       return this.handleNoNewerVersion(settings);
     }
@@ -295,9 +334,13 @@ export class UpdateService extends EventEmitter {
     }
 
     const { diff } = await computeMacUpdatePlan(appPath, manifest);
+    if (rev !== this.settingsRevision) return this.getStatus();
+
     this.pendingMacPlan = {
+      revision: rev,
       channel: settings.channel,
       source: settings.source,
+      client,
       manifest,
       diff,
       appPath,
@@ -315,7 +358,7 @@ export class UpdateService extends EventEmitter {
       checkedAt: Date.now(),
     });
 
-    if (settings.autoDownload) {
+    if (settings.autoDownload && rev === this.settingsRevision) {
       return await this.download();
     }
     return next;
@@ -323,14 +366,15 @@ export class UpdateService extends EventEmitter {
 
   private getWinDriver(): WinUpdaterDriver {
     if (!this.winDriver) {
-      this.winDriver = new WinUpdaterDriver(this.deps.userDataDir);
+      this.winDriver = new WinUpdaterDriver(this.deps.userDataDir, this.deps.sourceClientOptions);
     }
     return this.winDriver;
   }
 
-  private winCallbacks() {
+  private winCallbacks(rev: number, source: string) {
     return {
       onProgress: (progress: number, transferred?: number, total?: number) => {
+        if (rev !== this.settingsRevision) return;
         if (this.status.phase === 'downloading') {
           this.publishStatus({
             progress,
@@ -340,6 +384,7 @@ export class UpdateService extends EventEmitter {
         }
       },
       onDownloaded: () => {
+        if (rev !== this.settingsRevision) return;
         this.publishStatus({
           phase: 'ready',
           progress: 1,
@@ -347,18 +392,21 @@ export class UpdateService extends EventEmitter {
         });
       },
       onError: (err: Error) => {
+        if (rev !== this.settingsRevision) return;
         this.publishStatus({
           phase: 'error',
-          error: err.message,
+          error: errorMessage(err, source),
         });
       },
     };
   }
 
-  private async checkWin(settings: UpdateSettings): Promise<UpdateStatus> {
+  private async checkWin(settings: UpdateSettings, rev: number): Promise<UpdateStatus> {
     const driver = this.getWinDriver();
-    const cb = this.winCallbacks();
-    const available = await driver.check(settings.source, settings.channel, cb);
+    const cb = this.winCallbacks(rev, settings.source);
+    const client = new UpdateSourceClient(settings.source, this.deps.sourceClientOptions);
+    const available = await driver.check(settings.source, settings.channel, cb, client);
+    if (rev !== this.settingsRevision) return this.getStatus();
 
     if (!available || !isNewerVersion(available.version, this.deps.currentVersion)) {
       // 若通道内有 latest-win.json 但版本更低，同样遵守不提示降级原则
@@ -366,12 +414,13 @@ export class UpdateService extends EventEmitter {
     }
 
     let extra: WinLatestManifest | null = null;
-    try {
-      extra = await new UpdateSourceClient(settings.source).readJson<WinLatestManifest>(
-        `${settings.channel}/latest-win.json`,
-      );
-    } catch {
-      // 可选
+    if (!available.notes || !available.releasedAt || !available.fullBytes) {
+      try {
+        extra = await client.readJson<WinLatestManifest>(`${settings.channel}/latest-win.json`);
+      } catch {
+        // 可选
+      }
+      if (rev !== this.settingsRevision) return this.getStatus();
     }
 
     const next = this.publishStatus({
@@ -386,7 +435,7 @@ export class UpdateService extends EventEmitter {
       checkedAt: Date.now(),
     });
 
-    if (settings.autoDownload) {
+    if (settings.autoDownload && rev === this.settingsRevision) {
       return await this.download();
     }
     return next;
@@ -398,16 +447,22 @@ export class UpdateService extends EventEmitter {
     }
     if (this.downloadInFlight) return this.downloadInFlight;
 
-    this.downloadInFlight = this.doDownload().finally(() => {
-      this.downloadInFlight = null;
+    const rev = this.settingsRevision;
+    const run = this.doDownload(rev).finally(() => {
+      if (this.downloadInFlight === run) {
+        this.downloadInFlight = null;
+      }
     });
-    return this.downloadInFlight;
+    this.downloadInFlight = run;
+    return run;
   }
 
-  private async doDownload(): Promise<UpdateStatus> {
+  private async doDownload(rev: number): Promise<UpdateStatus> {
+    if (rev !== this.settingsRevision) return this.getStatus();
     if (this.status.phase === 'ready') return this.getStatus();
     if (this.status.phase !== 'available') {
       await this.check();
+      if (rev !== this.settingsRevision) return this.getStatus();
     }
     const postCheck = this.getStatus();
     if (postCheck.phase === 'ready') return postCheck;
@@ -417,7 +472,7 @@ export class UpdateService extends EventEmitter {
 
     if (this.deps.platform === 'darwin') {
       const plan = this.pendingMacPlan;
-      if (!plan) {
+      if (!plan || plan.revision !== rev) {
         return this.publishStatus({ phase: 'error', error: '请先检查更新' });
       }
       if (!isMacAppWritable(plan.appPath)) {
@@ -427,34 +482,46 @@ export class UpdateService extends EventEmitter {
       this.publishStatus({ phase: 'downloading', progress: 0, error: undefined });
       try {
         const blobsDir = join(this.deps.userDataDir, 'updates', 'mac-blobs');
-        const client = new UpdateSourceClient(plan.source);
         const stagedPath = await applyMacDeltaUpdate({
           currentAppPath: plan.appPath,
           blobsDir,
           channel: plan.channel,
           manifest: plan.manifest,
           diff: plan.diff,
-          source: client,
+          source: plan.client,
           onProgress: (done, total) => {
+            if (rev !== this.settingsRevision) return;
             const ratio = total > 0 ? Math.min(1, done / total) : 1;
             this.publishStatus({ phase: 'downloading', progress: ratio });
           },
         });
+        if (rev !== this.settingsRevision) {
+          try {
+            rmSync(stagedPath, { recursive: true, force: true });
+          } catch {
+            // 忽略过期暂存清理异常
+          }
+          return this.getStatus();
+        }
         this.stagedMacAppPath = stagedPath;
         return this.publishStatus({ phase: 'ready', progress: 1, error: undefined });
       } catch (err) {
+        if (rev !== this.settingsRevision) return this.getStatus();
         this.stagedMacAppPath = null;
-        return this.publishStatus({ phase: 'error', error: errorMessage(err) });
+        return this.publishStatus({ phase: 'error', error: errorMessage(err, plan.source) });
       }
     }
 
     if (this.deps.platform === 'win32') {
+      const settings = this.currentSettings();
       this.publishStatus({ phase: 'downloading', progress: 0, error: undefined });
       try {
-        await this.getWinDriver().download(this.winCallbacks());
+        await this.getWinDriver().download(this.winCallbacks(rev, settings.source));
+        if (rev !== this.settingsRevision) return this.getStatus();
         return this.publishStatus({ phase: 'ready', progress: 1, error: undefined });
       } catch (err) {
-        return this.publishStatus({ phase: 'error', error: errorMessage(err) });
+        if (rev !== this.settingsRevision) return this.getStatus();
+        return this.publishStatus({ phase: 'error', error: errorMessage(err, settings.source) });
       }
     }
 
@@ -497,7 +564,7 @@ export class UpdateService extends EventEmitter {
     }
 
     if (this.deps.platform === 'win32') {
-      await this.getWinDriver().install(this.deps.isPackaged, this.winCallbacks());
+      await this.getWinDriver().install(this.deps.isPackaged, this.winCallbacks(this.settingsRevision, this.currentSettings().source));
       return;
     }
 

@@ -118,40 +118,60 @@ export function deriveReleaseVersion(opts: DeriveVersionOptions): DerivedVersion
     throw new Error(`package.json version 不是合法的 semver: ${opts.pkgVersion}`);
   }
   const baseVersion = `${parsed.major}.${parsed.minor}.${parsed.patch}`;
+  const pub = opts.publishedVersion ? parseSemver(opts.publishedVersion) : null;
 
   if (opts.channel === 'stable') {
     if (opts.publishedVersion && compareSemver(baseVersion, opts.publishedVersion) <= 0) {
-      const pub = parseSemver(opts.publishedVersion);
-      const nextPatch =
-        pub && pub.major === parsed.major && pub.minor === parsed.minor
-          ? Math.max(parsed.patch, pub.patch) + 1
-          : parsed.patch + 1;
-      const bumped = `${parsed.major}.${parsed.minor}.${nextPatch}`;
+      const bumped = pub
+        ? pub.prerelease.length > 0
+          ? `${pub.major}.${pub.minor}.${pub.patch}`
+          : `${pub.major}.${pub.minor}.${pub.patch + 1}`
+        : `${parsed.major}.${parsed.minor}.${parsed.patch + 1}`;
+      if (compareSemver(bumped, opts.publishedVersion) <= 0) {
+        throw new Error(`推导版本号 ${bumped} 未严格大于已发布版本 ${opts.publishedVersion}`);
+      }
       return { version: bumped, writeBackPkgVersion: bumped };
     }
     return { version: baseVersion };
   }
 
-  // beta: <下一个 patch>-beta.<YYYYMMDDHHmm>
-  const targetPatch = parsed.prerelease.length > 0 ? parsed.patch : parsed.patch + 1;
-  const nextBase = `${parsed.major}.${parsed.minor}.${targetPatch}`;
-  let stamp = Number(formatBetaTimestamp(opts.now));
+  // beta: 取本地与已发布最大版本中较高者作为基线，保证候选严格大于已发布版本
+  let targetMajor = parsed.major;
+  let targetMinor = parsed.minor;
+  let targetPatch = parsed.prerelease.length > 0 ? parsed.patch : parsed.patch + 1;
 
-  if (opts.publishedVersion) {
-    const pub = parseSemver(opts.publishedVersion);
-    if (
-      pub &&
-      pub.major === parsed.major &&
-      pub.minor === parsed.minor &&
-      pub.patch === targetPatch &&
-      pub.prerelease.length >= 2 &&
-      pub.prerelease[0] === 'beta' &&
-      typeof pub.prerelease[1] === 'number' &&
-      pub.prerelease[1] >= stamp
-    ) {
-      stamp = pub.prerelease[1] + 1;
+  if (pub) {
+    if (pub.major > targetMajor || (pub.major === targetMajor && pub.minor > targetMinor)) {
+      targetMajor = pub.major;
+      targetMinor = pub.minor;
+      targetPatch = pub.prerelease.length === 0 ? pub.patch + 1 : pub.patch;
+    } else if (pub.major === targetMajor && pub.minor === targetMinor) {
+      if (pub.prerelease.length === 0 && pub.patch >= targetPatch) {
+        targetPatch = pub.patch + 1;
+      } else if (pub.prerelease.length > 0 && pub.patch > targetPatch) {
+        targetPatch = pub.patch;
+      }
     }
   }
 
-  return { version: `${nextBase}-beta.${stamp}` };
+  let stamp = Number(formatBetaTimestamp(opts.now));
+  if (
+    pub &&
+    pub.major === targetMajor &&
+    pub.minor === targetMinor &&
+    pub.patch === targetPatch &&
+    pub.prerelease.length > 0
+  ) {
+    if (pub.prerelease[0] === 'beta' && typeof pub.prerelease[1] === 'number' && pub.prerelease[1] >= stamp) {
+      stamp = pub.prerelease[1] + 1;
+    } else if (compareSemver(`${targetMajor}.${targetMinor}.${targetPatch}-beta.${stamp}`, opts.publishedVersion!) <= 0) {
+      targetPatch += 1;
+    }
+  }
+
+  const candidate = `${targetMajor}.${targetMinor}.${targetPatch}-beta.${stamp}`;
+  if (opts.publishedVersion && compareSemver(candidate, opts.publishedVersion) <= 0) {
+    throw new Error(`推导版本号 ${candidate} 未严格大于已发布版本 ${opts.publishedVersion}`);
+  }
+  return { version: candidate };
 }

@@ -12,6 +12,13 @@ export interface MacFileEntry {
   target?: string;
 }
 
+export interface MacBlobLocation {
+  tag: string;
+  asset: string;
+  offset: number;
+  size: number;
+}
+
 export interface MacLatestManifest {
   version: string;
   releasedAt: number;
@@ -23,6 +30,8 @@ export interface MacLatestManifest {
     size: number;
   };
   files: Record<string, MacFileEntry>;
+  /** GitHub Releases 源使用的 pack 索引：sha256 -> { tag, asset, offset, size } */
+  blobLocations?: Record<string, MacBlobLocation>;
 }
 
 export interface WinLatestManifest {

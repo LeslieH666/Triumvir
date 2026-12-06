@@ -116,13 +116,36 @@ export function formatBytes(n?: number): string {
   return `${(n / 1024 ** 3).toFixed(2)} GB`;
 }
 
-/** 更新来源校验：空 / 本机绝对路径 / http(s) 地址 */
+/** 官方默认更新源（UpdateSettings.source 为空时生效） */
+export const DEFAULT_GITHUB_REPO = 'LeslieH666/Triumvir';
+const REPO_RE = /^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/;
+const GITHUB_URL_RE = /^https:\/\/github\.com\//i;
+export const SOURCE_ERROR = '更新来源必须是 github:owner/repo、http(s):// 地址或本机绝对路径';
+
+/**
+ * 解析 GitHub 来源，返回 owner/repo；空字符串视为官方默认源；不是 GitHub 形式（或格式不对）时返回 null。
+ * 接受 `github:owner/repo` 与 `https://github.com/owner/repo`（可带末尾 / 或 .git）。
+ */
+export function githubRepoOf(src: string | undefined): string | null {
+  const s = (src ?? '').trim();
+  if (!s) return DEFAULT_GITHUB_REPO;
+  let repo: string;
+  if (/^github:/i.test(s)) repo = s.slice('github:'.length).trim();
+  else if (GITHUB_URL_RE.test(s)) repo = s.replace(GITHUB_URL_RE, '').replace(/\/+$/, '').replace(/\.git$/i, '');
+  else return null;
+  return REPO_RE.test(repo) ? repo : null;
+}
+
+export const githubReleasesUrl = (repo: string): string => `https://github.com/${repo}/releases`;
+
+/** 更新来源校验：空 / github:owner/repo / https://github.com/owner/repo / 其他 http(s) 地址 / 本机绝对路径 */
 export function validateSource(src: string): string | null {
   const s = src.trim();
   if (!s) return null;
+  if (/^github:/i.test(s) || GITHUB_URL_RE.test(s)) return githubRepoOf(s) ? null : SOURCE_ERROR;
   if (/^https?:\/\/[^\s/]+/i.test(s)) return null;
   if (s.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(s) || s.startsWith('\\\\')) return null;
-  return '请填写 http(s):// 开头的地址，或本机文件夹的完整路径';
+  return SOURCE_ERROR;
 }
 
 export const CHANNEL_LABELS = { stable: '正式版', beta: '测试版' } as const;

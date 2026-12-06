@@ -16,6 +16,29 @@ npm run dist       # 打包、临时签名并安装到 /Applications/Triumvir.ap
 
 前置条件：本机已登录各家 Agent——`~/.claude`（Claude）、`~/.codex/auth.json`（Codex）、Antigravity.app 已安装并运行。
 
+## 发布到 GitHub
+
+Triumvir 默认从 `LeslieH666/Triumvir` 的 GitHub 发布页获取更新。你也可以在设置里填入局域网共享地址，或选择本机的更新文件夹。
+
+在 Mac 上安装 GitHub CLI（`gh`），运行 `gh auth login`，并确认账号有目标仓库的发布权限。要一起打包 Windows 版，请先在 `~/.ssh/config` 中配置 `win` 主机。[GitHub CLI](https://cli.github.com/)
+
+```bash
+# 构建并发布 macOS 和 Windows 测试版
+npm run release -- --channel beta --platform all --github
+
+# 发布正式版并填写更新说明
+npm run release -- --channel stable --platform all --github --notes "修复若干问题并优化体验"
+
+# 预演 macOS 发布，生成文件并列出待上传的附件
+npm run release -- --channel beta --platform mac --github --dry-run
+```
+
+- `--dry-run` 会读取 GitHub 上的发布记录，生成文件到 `~/TriumvirReleases/github-staging/<tag>/`，并跳过上传。
+- macOS 发布会复用历史版本里已有的文件，把新文件合并成更新包。应用按需下载并逐个校验。
+- Windows 正式版会同时上传两份通道清单，让测试版用户也能升到更新的正式版。
+- 本机或局域网发布时省略 `--github`，文件会写入 `~/TriumvirReleases/{stable,beta}/`。可用 `TRIUMVIR_RELEASE_DIR` 更改存放位置。
+- 可用 `TRIUMVIR_GITHUB_REPO` 指定发布仓库，用 `GITHUB_TOKEN` 提高 GitHub 接口的请求额度。
+
 ## 架构
 
 ```

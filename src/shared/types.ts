@@ -578,8 +578,11 @@ export type UpdateChannel = 'stable' | 'beta';
 export interface UpdateSettings {
   channel: UpdateChannel;
   /**
-   * 更新来源：本机目录（绝对路径，发布机自己用）或 http(s) 地址（局域网内其他设备用，
-   * 例如 http://192.168.5.20:47900）。为空时使用默认：本机的发布目录 ~/TriumvirReleases。
+   * 更新来源：
+   * - 空字符串：官方默认 GitHub 发布（github:LeslieH666/Triumvir）
+   * - github:<owner>/<repo> 或 https://github.com/<owner>/<repo>：从指定 GitHub 仓库 Releases 拉取
+   * - 其他 http(s):// 地址：局域网目录源（例如 http://192.168.5.20:47900）
+   * - 本机绝对路径：本地发布目录（如发布机调试用）
    */
   source: string;
   /** 启动时及每隔多少小时自动检查；0 表示只手动检查 */
@@ -621,4 +624,6 @@ export interface UpdateStatus {
   checkedAt?: number;
   /** serveOnLan 开启时，其他设备应填写的地址（如 http://192.168.5.20:47900） */
   lanUrl?: string;
+  /** 当前生效更新来源的简短描述（如 "GitHub · LeslieH666/Triumvir"、"局域网 http://..."、"本机 /path"） */
+  sourceLabel?: string;
 }

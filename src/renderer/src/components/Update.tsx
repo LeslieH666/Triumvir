@@ -8,6 +8,8 @@ import {
   checkUpdate,
   downloadUpdate,
   formatBytes,
+  githubReleasesUrl,
+  githubRepoOf,
   installUpdate,
   isBetaVersion,
   saveUpdateSettings,
@@ -374,6 +376,9 @@ export function UpdatePanelView({
     : [...INTERVALS, { v: settings.checkIntervalHours, label: `每 ${settings.checkIntervalHours} 小时` }];
   const toStableFromBeta = settings.channel === 'stable' && isBetaVersion(status?.currentVersion);
   const checking = status?.phase === 'checking' || busy === 'check';
+  // 生效来源按已保存的设置判断（输入框里未提交的草稿不算）
+  const repo = githubRepoOf(settings.source);
+  const sourceLabel = status?.sourceLabel?.trim();
 
   return (
     <Section title="更新" className="update-panel">
@@ -401,7 +406,7 @@ export function UpdatePanelView({
           <input
             id="update-source"
             value={source}
-            placeholder="本机发布目录（默认）"
+            placeholder="留空使用官方 GitHub 发布（LeslieH666/Triumvir）"
             spellCheck={false}
             onChange={(e) => setSource(e.target.value)}
             onBlur={() => commitSource()}
@@ -421,8 +426,31 @@ export function UpdatePanelView({
         {sourceError ? (
           <div className="form-hint form-hint-error">{sourceError}</div>
         ) : (
-          <div className="form-hint">留空使用本机发布目录；其他设备填写发布机共享的 http 地址。</div>
+          <div className="form-hint">可填写其他 GitHub 仓库的地址、共享更新地址，或选择本机的更新文件夹。</div>
         )}
+        {repo ? (
+          <div className="update-source-info small">
+            <Icon name="box" size={12} />
+            <span className="update-source-label" title={`来自 GitHub · ${repo}`}>
+              来自 GitHub · {repo}
+            </span>
+            <a
+              className="update-source-link"
+              href={githubReleasesUrl(repo)}
+              onClick={(e) => (e.preventDefault(), void window.hub?.openUrl?.(githubReleasesUrl(repo)))}
+            >
+              发布页
+              <Icon name="external" size={11} />
+            </a>
+          </div>
+        ) : sourceLabel ? (
+          <div className="update-source-info small">
+            <Icon name="box" size={12} />
+            <span className="update-source-label" title={sourceLabel}>
+              {sourceLabel}
+            </span>
+          </div>
+        ) : null}
       </div>
 
       <div className="form-row">

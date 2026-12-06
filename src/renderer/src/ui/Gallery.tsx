@@ -580,11 +580,26 @@ function Board({ theme }: { theme: 'light' | 'dark' }): React.JSX.Element {
           {[UPDATE_PHASES[2], UPDATE_PHASES[3], UPDATE_PHASES[4], UPDATE_PHASES[0], UPDATE_PHASES[6], UPDATE_PHASES[7]].map((st) => (
             <UpdateCardView key={st.phase} inline status={st} onCheck={noop} onDownload={noop} onInstall={noop} onLater={noop} />
           ))}
+          <UpdateCardView inline status={demoUpdate('error', { error: 'GitHub 接口访问受限，请稍后再试' })} onCheck={noop} onDownload={noop} onInstall={noop} onLater={noop} />
         </div>
         <div className="gallery-sidebar-col">
           <UpdatePanelView
             status={demoUpdate('up-to-date', { lanUrl: 'http://192.168.5.20:47900' })}
             settings={{ channel: 'beta', source: '', checkIntervalHours: 4, autoDownload: true, serveOnLan: true }}
+            onSave={noop}
+            onCheck={noop}
+            onPick={async () => null}
+          />
+          <UpdatePanelView
+            status={demoUpdate('available', { version: '0.1.1', sourceLabel: 'GitHub · LeslieH666/Triumvir' })}
+            settings={{ channel: 'stable', source: 'https://github.com/LeslieH666/Triumvir.git', checkIntervalHours: 24, autoDownload: false, serveOnLan: false }}
+            onSave={noop}
+            onCheck={noop}
+            onPick={async () => null}
+          />
+          <UpdatePanelView
+            status={demoUpdate('up-to-date', { sourceLabel: '局域网 http://192.168.5.20:47900' })}
+            settings={{ channel: 'beta', source: 'http://192.168.5.20:47900', checkIntervalHours: 4, autoDownload: true, serveOnLan: false }}
             onSave={noop}
             onCheck={noop}
             onPick={async () => null}

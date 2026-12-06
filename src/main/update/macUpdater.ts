@@ -24,7 +24,7 @@ import {
   type MacLatestManifest,
   type MacManifestDiff,
 } from './manifest';
-import type { UpdateSourceClient } from './source';
+import type { PackBlobRequest, UpdateSourceClient } from './source';
 
 const execFileAsync = promisify(execFile);
 
@@ -179,6 +179,7 @@ export async function applyMacDeltaUpdate(opts: ApplyMacUpdateOptions): Promise<
   opts.onProgress?.(0, totalBytes);
 
   // 1. 下载并校验 sha256 blobs（复用本地已验证缓存）
+  const missingBlobs: Array<{ sha256: string; size: number; localBlobPath: string }> = [];
   for (const blob of opts.diff.blobsToDownload) {
     const localBlobPath = join(opts.blobsDir, blob.sha256);
     let cacheHit = false;
@@ -188,7 +189,7 @@ export async function applyMacDeltaUpdate(opts: ApplyMacUpdateOptions): Promise<
         if (actual === blob.sha256) {
           cacheHit = true;
           downloadedBytes += blob.size;
-          opts.onProgress?.(downloadedBytes, totalBytes);
+          opts.onProgress?.(Math.min(totalBytes, downloadedBytes), totalBytes);
         } else {
           rmSync(localBlobPath, { force: true });
         }
@@ -198,18 +199,45 @@ export async function applyMacDeltaUpdate(opts: ApplyMacUpdateOptions): Promise<
     }
 
     if (!cacheHit) {
-      let blobProgress = 0;
-      await opts.source.fetchVerifiedFile(
-        `${opts.channel}/mac-blobs/${blob.sha256}`,
-        localBlobPath,
-        blob.sha256,
-        (delta) => {
-          blobProgress += delta;
-          opts.onProgress?.(Math.min(totalBytes, downloadedBytes + blobProgress), totalBytes);
-        },
-      );
-      downloadedBytes += blob.size;
-      opts.onProgress?.(Math.min(totalBytes, downloadedBytes), totalBytes);
+      missingBlobs.push({ sha256: blob.sha256, size: blob.size, localBlobPath });
+    }
+  }
+
+  if (missingBlobs.length > 0) {
+    const sourceInfo = opts.source.describe();
+    if (sourceInfo.kind === 'github') {
+      const locations = opts.manifest.blobLocations;
+      const packRequests: PackBlobRequest[] = missingBlobs.map((blob) => {
+        const loc = locations?.[blob.sha256];
+        if (!loc) {
+          throw new Error(`更新清单缺少 blob 位置: ${blob.sha256}`);
+        }
+        return {
+          sha256: blob.sha256,
+          size: blob.size,
+          destPath: blob.localBlobPath,
+          location: loc,
+        };
+      });
+      await opts.source.fetchVerifiedBlobsFromPacks(packRequests, (delta) => {
+        downloadedBytes += delta;
+        opts.onProgress?.(Math.min(totalBytes, downloadedBytes), totalBytes);
+      });
+    } else {
+      for (const blob of missingBlobs) {
+        let blobProgress = 0;
+        await opts.source.fetchVerifiedFile(
+          `${opts.channel}/mac-blobs/${blob.sha256}`,
+          blob.localBlobPath,
+          blob.sha256,
+          (delta) => {
+            blobProgress += delta;
+            opts.onProgress?.(Math.min(totalBytes, downloadedBytes + blobProgress), totalBytes);
+          },
+        );
+        downloadedBytes += blob.size;
+        opts.onProgress?.(Math.min(totalBytes, downloadedBytes), totalBytes);
+      }
     }
   }
 

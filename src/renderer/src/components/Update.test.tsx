@@ -3,7 +3,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import type { UpdatePhase, UpdateSettings, UpdateStatus } from '@shared/types';
 import { installHubMock } from '../test/hubMock';
 import { UpdateButtonView, UpdateCardView, UpdateEntry, UpdatePanelView, updateButtonLook } from './Update';
-import { formatBytes, resetUpdateStore, validateSource } from '../updateStore';
+import { formatBytes, githubRepoOf, resetUpdateStore, SOURCE_ERROR, validateSource } from '../updateStore';
 
 const st = (phase: UpdatePhase, p: Partial<UpdateStatus> = {}): UpdateStatus => ({ phase, currentVersion: '0.1.0', channel: 'stable', ...p });
 const SETTINGS: UpdateSettings = { channel: 'stable', source: '', checkIntervalHours: 4, autoDownload: false, serveOnLan: false };
@@ -156,13 +156,55 @@ describe('配置页「更新」区块', () => {
     const input = screen.getByLabelText('更新来源');
     fireEvent.change(input, { target: { value: 'abc' } });
     fireEvent.blur(input);
-    expect(screen.getByText(/请填写 http/)).toBeTruthy();
+    expect(screen.getByText(SOURCE_ERROR)).toBeTruthy();
     expect(onSave).not.toHaveBeenCalled();
     fireEvent.change(input, { target: { value: 'http://192.168.5.20:47900' } });
     fireEvent.keyDown(input, { key: 'Enter' });
     expect(onSave).toHaveBeenLastCalledWith({ ...SETTINGS, source: 'http://192.168.5.20:47900' });
     fireEvent.click(screen.getByRole('button', { name: '选择本机文件夹' }));
     await waitFor(() => expect(onSave).toHaveBeenLastCalledWith({ ...SETTINGS, source: '/Users/me/Releases' }));
+  });
+
+  it('来源为空：placeholder 与官方 GitHub 提示，发布页用外链打开', () => {
+    const hub = installHubMock({ openUrl: vi.fn(async () => undefined) });
+    render(<UpdatePanelView status={st('idle')} settings={SETTINGS} onSave={vi.fn()} onCheck={vi.fn()} onPick={async () => null} />);
+    expect(screen.getByLabelText('更新来源').getAttribute('placeholder')).toBe('留空使用官方 GitHub 发布（LeslieH666/Triumvir）');
+    expect(screen.getByText('来自 GitHub · LeslieH666/Triumvir')).toBeTruthy();
+    const link = screen.getByRole('link', { name: /发布页/ });
+    expect(link.getAttribute('href')).toBe('https://github.com/LeslieH666/Triumvir/releases');
+    fireEvent.click(link);
+    expect(hub.openUrl).toHaveBeenCalledWith('https://github.com/LeslieH666/Triumvir/releases');
+  });
+
+  it('自定义 GitHub 来源（URL 形式）显示规范化后的 owner/repo，并优先于 sourceLabel', () => {
+    installHubMock();
+    const status = st('up-to-date', { sourceLabel: 'GitHub · me/fork' });
+    render(<UpdatePanelView status={status} settings={{ ...SETTINGS, source: 'https://github.com/me/fork.git' }} onSave={vi.fn()} onCheck={vi.fn()} onPick={async () => null} />);
+    expect(screen.getByText('来自 GitHub · me/fork')).toBeTruthy();
+    expect(screen.queryByText('GitHub · me/fork')).toBeNull();
+    expect(screen.getByRole('link', { name: /发布页/ }).getAttribute('href')).toBe('https://github.com/me/fork/releases');
+  });
+
+  it('非 GitHub 来源：不显示发布页，有 sourceLabel 时显示', () => {
+    installHubMock();
+    const lan = { ...SETTINGS, source: 'http://192.168.5.20:47900' };
+    const { rerender } = render(<UpdatePanelView status={st('idle')} settings={lan} onSave={vi.fn()} onCheck={vi.fn()} onPick={async () => null} />);
+    expect(screen.queryByText(/来自 GitHub/)).toBeNull();
+    expect(screen.queryByRole('link', { name: /发布页/ })).toBeNull();
+    rerender(<UpdatePanelView status={st('idle', { sourceLabel: '局域网 http://192.168.5.20:47900' })} settings={lan} onSave={vi.fn()} onCheck={vi.fn()} onPick={async () => null} />);
+    expect(screen.getByText('局域网 http://192.168.5.20:47900')).toBeTruthy();
+  });
+
+  it('未提交的草稿不改变生效来源提示；保存 github: 形式', () => {
+    installHubMock();
+    const onSave = vi.fn();
+    render(<UpdatePanelView status={st('idle')} settings={SETTINGS} onSave={onSave} onCheck={vi.fn()} onPick={async () => null} />);
+    const input = screen.getByLabelText('更新来源');
+    fireEvent.change(input, { target: { value: 'http://192.168.5.20:47900' } });
+    expect(screen.getByText('来自 GitHub · LeslieH666/Triumvir')).toBeTruthy();
+    fireEvent.change(input, { target: { value: 'github:me/fork' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(onSave).toHaveBeenLastCalledWith({ ...SETTINGS, source: 'github:me/fork' });
   });
 
   it('局域网共享：开启后显示 lanUrl 并可复制', async () => {
@@ -199,11 +241,39 @@ describe('工具函数', () => {
     expect(formatBytes(5.5 * 1024 * 1024)).toBe('5.5 MB');
     expect(formatBytes(430 * 1024 * 1024)).toBe('430 MB');
   });
-  it('validateSource', () => {
-    expect(validateSource('')).toBeNull();
-    expect(validateSource('https://x.local/rel')).toBeNull();
-    expect(validateSource('/Users/me/Rel')).toBeNull();
-    expect(validateSource('D:\\Releases')).toBeNull();
-    expect(validateSource('releases')).not.toBeNull();
+  it('validateSource：接受的形式', () => {
+    for (const ok of [
+      '',
+      '   ',
+      'github:LeslieH666/Triumvir',
+      'github:my-org/repo.name_x',
+      'https://github.com/LeslieH666/Triumvir',
+      'https://github.com/LeslieH666/Triumvir/',
+      'https://github.com/LeslieH666/Triumvir.git',
+      'https://x.local/rel',
+      'http://192.168.5.20:47900',
+      '/Users/me/Rel',
+      'D:\\Releases',
+      'c:/Releases',
+      '\\\\nas\\share\\rel',
+    ])
+      expect(validateSource(ok), ok).toBeNull();
+  });
+
+  it('validateSource：拒绝的形式，文案与契约一致', () => {
+    for (const bad of ['releases', 'github:', 'github:owner', 'github:owner/repo/extra', 'github:bad_owner/repo', 'https://github.com/owner', 'https://github.com/a/b/releases', 'ftp://x', './rel', 'D:rel'])
+      expect(validateSource(bad), bad).toBe(SOURCE_ERROR);
+    expect(SOURCE_ERROR).toBe('更新来源必须是 github:owner/repo、http(s):// 地址或本机绝对路径');
+  });
+
+  it('githubRepoOf：规范化为 owner/repo，空为官方源', () => {
+    expect(githubRepoOf('')).toBe('LeslieH666/Triumvir');
+    expect(githubRepoOf(undefined)).toBe('LeslieH666/Triumvir');
+    expect(githubRepoOf(' github:a/b ')).toBe('a/b');
+    expect(githubRepoOf('https://github.com/a/b.git')).toBe('a/b');
+    expect(githubRepoOf('https://github.com/a/b/')).toBe('a/b');
+    expect(githubRepoOf('http://192.168.5.20:47900')).toBeNull();
+    expect(githubRepoOf('/Users/me/Rel')).toBeNull();
+    expect(githubRepoOf('github:nope')).toBeNull();
   });
 });

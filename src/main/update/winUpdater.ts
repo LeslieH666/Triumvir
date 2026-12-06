@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import type { NsisUpdater } from 'electron-updater';
 import type { UpdateChannel } from '@shared/types';
 import { LanReleaseServer } from './lanServer';
-import { resolveSourceBase, UpdateSourceClient } from './source';
+import { mapNetworkErrorMessage, resolveSourceBase, UpdateSourceClient, type FetchOptions } from './source';
 import type { WinLatestManifest } from './manifest';
 
 export interface WinCheckResult {
@@ -32,8 +32,12 @@ export class WinUpdaterDriver {
   private localBridgeServer: LanReleaseServer | null = null;
   private localBridgeDir: string | null = null;
   private fallbackConfigPath: string | null = null;
+  private activeSourceIsGithub = true;
 
-  constructor(private readonly userDataDir: string) {}
+  constructor(
+    private readonly userDataDir: string,
+    private readonly sourceClientOptions?: FetchOptions,
+  ) {}
 
   private async ensureUpdater(cb: WinUpdaterCallbacks): Promise<NsisUpdater> {
     if (this.updater) return this.updater;
@@ -58,7 +62,7 @@ export class WinUpdaterDriver {
         cfgPath,
         [
           'provider: generic',
-          'url: http://127.0.0.1:47900/stable',
+          'url: https://github.com/LeslieH666/Triumvir/releases/latest/download',
           'updaterCacheDirName: agent-hub-updater',
           '',
         ].join('\n'),
@@ -83,8 +87,13 @@ export class WinUpdaterDriver {
     return updater;
   }
 
-  private async resolveFeedUrl(source: string, channel: UpdateChannel): Promise<string> {
+  async resolveFeedUrl(source: string, channel: UpdateChannel, sharedClient?: UpdateSourceClient): Promise<string> {
     const resolved = resolveSourceBase(source);
+    if (resolved.kind === 'github') {
+      const client = sharedClient ?? new UpdateSourceClient(source, this.sourceClientOptions);
+      const requiredAsset = channel === 'beta' ? 'beta.yml' : 'latest.yml';
+      return await client.resolveGithubReleaseDownloadBase(channel, requiredAsset);
+    }
     if (resolved.kind === 'http') {
       return `${resolved.baseUrl}/${channel}`;
     }
@@ -98,9 +107,27 @@ export class WinUpdaterDriver {
     return `http://127.0.0.1:${this.localBridgeServer.listeningPort}/${channel}`;
   }
 
-  async check(source: string, channel: UpdateChannel, cb: WinUpdaterCallbacks): Promise<WinCheckResult | null> {
+  async check(
+    source: string,
+    channel: UpdateChannel,
+    cb: WinUpdaterCallbacks,
+    sharedClient?: UpdateSourceClient,
+  ): Promise<WinCheckResult | null> {
     const updater = await this.ensureUpdater(cb);
-    const feedUrl = await this.resolveFeedUrl(source, channel);
+    const resolved = resolveSourceBase(source);
+    const isGithub = resolved.kind === 'github';
+    this.activeSourceIsGithub = isGithub;
+    const client = sharedClient ?? new UpdateSourceClient(source, this.sourceClientOptions);
+    const requiredAsset = channel === 'beta' ? 'beta.yml' : 'latest.yml';
+
+    let selectedGithubTag: string | null = null;
+    let feedUrl: string;
+    if (isGithub) {
+      selectedGithubTag = await client.resolveGithubTag(channel, requiredAsset);
+      feedUrl = client.githubReleaseDownloadBaseForTag(selectedGithubTag);
+    } else {
+      feedUrl = await this.resolveFeedUrl(source, channel, client);
+    }
 
     // stable 使用默认通道名（对应 latest.yml）；beta 对应 beta.yml
     updater.channel = channel === 'beta' ? 'beta' : null;
@@ -113,7 +140,12 @@ export class WinUpdaterDriver {
       useMultipleRangeRequest: false,
     });
 
-    const result = await updater.checkForUpdates();
+    let result;
+    try {
+      result = await updater.checkForUpdates();
+    } catch (err) {
+      throw new Error(mapNetworkErrorMessage(err, isGithub, 'winUpdater.check'), { cause: err });
+    }
     if (!result || !result.isUpdateAvailable) {
       return null;
     }
@@ -121,8 +153,9 @@ export class WinUpdaterDriver {
     const info = result.updateInfo;
     let extraMeta: WinLatestManifest | null = null;
     try {
-      const client = new UpdateSourceClient(source);
-      extraMeta = await client.readJson<WinLatestManifest>(`${channel}/latest-win.json`);
+      extraMeta = selectedGithubTag
+        ? await client.readJsonForGithubTag<WinLatestManifest>(selectedGithubTag, 'latest-win.json')
+        : await client.readJson<WinLatestManifest>(`${channel}/latest-win.json`);
     } catch {
       // 可选补充字段；缺失时从 UpdateInfo 提取
     }
@@ -143,7 +176,11 @@ export class WinUpdaterDriver {
 
   async download(cb: WinUpdaterCallbacks): Promise<void> {
     const updater = await this.ensureUpdater(cb);
-    await updater.downloadUpdate();
+    try {
+      await updater.downloadUpdate();
+    } catch (err) {
+      throw new Error(mapNetworkErrorMessage(err, this.activeSourceIsGithub, 'winUpdater.download'), { cause: err });
+    }
   }
 
   async install(isPackaged: boolean, cb: WinUpdaterCallbacks): Promise<void> {
