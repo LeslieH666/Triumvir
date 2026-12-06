@@ -22,6 +22,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
     "test": "vitest run",
     "smoke:remote": "node --input-type=module -e \"import { createServer } from 'vite'; import { resolve } from 'node:path'; const s = await createServer({ root: process.cwd(), configFile: false, logLevel: 'error', resolve: { alias: { '@shared': resolve('src/shared') } }, server: { middlewareMode: true } }); try { await s.ssrLoadModule('/scripts/remote-smoke.ts'); } finally { await s.close(); }\"",
+    "e2e:update": "node scripts/run-update-e2e.mjs",
     "postinstall": "node node_modules/electron/install.js",
     "package": "npm run build && electron-builder --mac dir",
     "dist": "bash scripts/install-mac.sh",
