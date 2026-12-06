@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { query, type SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import type { AgentEvent, AgentHealth, TaskSpec } from '@shared/types';
 import { CLAUDE_LOGIN_ERROR, claudeToken } from '../quota/claude';
+import { locateCli, type CliLocateResult } from './cliLocator';
 import { collaborationPreamble, type AgentAdapter, type RunContext } from './types';
 
 const CLAUDE_PROVIDERS = ['BEDROCK', 'VERTEX', 'FOUNDRY', 'MANTLE', 'ANTHROPIC_AWS', 'ANTHROPIC_GOOGLE_CLOUD'];
@@ -28,24 +29,44 @@ async function hasWindowsLogin(): Promise<boolean> {
   return !!await claudeToken().catch(() => undefined);
 }
 
-/** Claude：通过 Claude Agent SDK（内置 Claude Code 运行时）驱动，复用本机 ~/.claude 登录状态 */
+/** Claude：通过 Claude Agent SDK 调用本机 Claude Code CLI，复用本机 ~/.claude 登录状态 */
 export class ClaudeAdapter implements AgentAdapter {
   readonly id = 'claude' as const;
 
+  constructor(private readonly locate: () => Promise<CliLocateResult> = () => locateCli('claude')) {}
+
   async health(): Promise<AgentHealth> {
+    const { found, searchedSummary } = await this.locate();
+    if (!found) {
+      return {
+        id: this.id,
+        installed: false,
+        loggedIn: false,
+        label: '未安装',
+        detail: searchedSummary,
+      };
+    }
     const configDir = join(homedir(), '.claude');
     const loggedIn = process.platform === 'win32'
       ? await hasWindowsLogin()
       : existsSync(configDir) || !!process.env.ANTHROPIC_API_KEY;
     return {
       id: this.id,
-      installed: true, // SDK 自带运行时
+      installed: true,
       loggedIn,
-      ...(loggedIn ? { detail: '使用本机 Claude 登录' } : { label: '未登录', detail: CLAUDE_LOGIN_ERROR }),
+      ...(found.version ? { version: found.version } : {}),
+      binPath: found.path,
+      binSource: found.source,
+      ...(loggedIn ? { detail: '沿用本机 Claude 登录信息' } : { label: '未登录', detail: CLAUDE_LOGIN_ERROR }),
     };
   }
 
   async *run(task: TaskSpec, ctx: RunContext): AsyncIterable<AgentEvent> {
+    const { found } = await this.locate();
+    if (!found) {
+      throw new Error('本机找不到 Claude Code。请先安装，或在左侧 Agent 面板选择已有路径。');
+    }
+
     const abortController = new AbortController();
     const onAbort = (): void => abortController.abort();
     if (ctx.signal.aborted) {
@@ -57,6 +78,7 @@ export class ClaudeAdapter implements AgentAdapter {
     const q = query({
       prompt: (ctx.skipPreamble ? '' : collaborationPreamble(this.id, task.readOnly)) + task.prompt,
       options: {
+        pathToClaudeCodeExecutable: found.path,
         cwd: task.cwd,
         resume: task.resumeSessionId,
         model: task.model,

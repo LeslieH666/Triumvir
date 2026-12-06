@@ -1,27 +1,140 @@
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, posix, win32 } from 'node:path';
 import { Codex, type ThreadOptions } from '@openai/codex-sdk';
 import type { AgentEvent, AgentHealth, TaskSpec } from '@shared/types';
+import { locateCli, type CliLocateResult } from './cliLocator';
 import { collaborationPreamble, type AgentAdapter, type RunContext } from './types';
 
 const TEAM_MCP_TIMEOUT_SEC = 14400; // 4 小时，覆盖长耗时成员分派与两阶段方案评审
 
-/** Codex：通过 @openai/codex-sdk 驱动（内置 codex 二进制），复用本机 ~/.codex 登录状态 */
+function defaultIsDirectory(p: string): boolean {
+  try {
+    return statSync(p).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 根据实际使用的 Codex 二进制路径推算配套工具目录（例如内置 `rg` 所在的 `codex-path` / `path`）：
+ * - npm 新版布局：`vendor/<triple>/bin/codex(.exe)` -> `vendor/<triple>/codex-path`
+ * - npm 旧版布局：`vendor/<triple>/codex/codex(.exe)` -> `vendor/<triple>/path`
+ * - ChatGPT 桌面版：`codex-cli/bin/codex`（或 `codex-cli/CodexCLI.app/Contents/MacOS/codex`）-> `codex-cli/codex-path`
+ * - Windows Codex 桌面版：`Codex/bin/<hash>/codex.exe` -> `Codex/codex-path`（若存在）
+ * 参考 `@openai/codex-sdk/dist/index.js` 中 `resolveNativePackage` 与 `prependPathDirs` 逻辑。
+ */
+export function resolveCodexCompanionPathDirs(
+  binPath: string,
+  opts?: { platform?: NodeJS.Platform; isDirectory?: (p: string) => boolean },
+): string[] {
+  const platform = opts?.platform ?? process.platform;
+  const isDir = opts?.isDirectory ?? defaultIsDirectory;
+  const pathApi = platform === 'win32' ? win32 : posix;
+  const binDir = pathApi.dirname(binPath);
+
+  const candidates: string[] = [
+    pathApi.resolve(binDir, '..', 'codex-path'),
+    pathApi.resolve(binDir, '..', 'path'),
+    pathApi.resolve(binDir, 'codex-path'),
+    pathApi.resolve(binDir, 'path'),
+    pathApi.resolve(binDir, '..', '..', 'codex-path'),
+    pathApi.resolve(binDir, '..', '..', 'path'),
+  ];
+
+  // macOS 直接选中嵌套 bundle 内二进制（如 CodexCLI.app/Contents/MacOS/codex）时，回到 .app 同级查 codex-path
+  if (platform !== 'win32' && /\.app\/Contents\/MacOS$/i.test(binDir)) {
+    candidates.push(
+      pathApi.resolve(binDir, '..', '..', '..', 'codex-path'),
+      pathApi.resolve(binDir, '..', '..', '..', 'path'),
+    );
+  }
+
+  const seen = new Set<string>();
+  const dirs: string[] = [];
+  for (const dir of candidates) {
+    const key = platform === 'win32' ? dir.toLowerCase() : dir;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (isDir(dir)) dirs.push(dir);
+  }
+  return dirs;
+}
+
+/**
+ * 构造传给 `new Codex({ env })` 的环境变量：
+ * - 当检测到配套工具目录（如 `codex-path`）时，完整保留原环境变量并把配套目录前置到 PATH；
+ * - 注意 `@openai/codex-sdk` 传入 `env` 后不再继承 `process.env`，因此必须完整拷贝 `baseEnv` 中已定义的键；
+ * - 若不存在配套目录则返回 `undefined`，由 SDK 按默认行为继承 `process.env`。
+ */
+export function buildCodexEnv(
+  binPath: string,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  opts?: { platform?: NodeJS.Platform; isDirectory?: (p: string) => boolean },
+): Record<string, string> | undefined {
+  const platform = opts?.platform ?? process.platform;
+  const pathDirs = resolveCodexCompanionPathDirs(binPath, opts);
+  if (pathDirs.length === 0) return undefined;
+
+  const env: Record<string, string> = {};
+  for (const [k, v] of Object.entries(baseEnv)) {
+    if (v !== undefined) env[k] = v;
+  }
+
+  const delimiter = platform === 'win32' ? ';' : ':';
+  let pathKey = 'PATH';
+  if (platform === 'win32') {
+    const matchingKeys = Object.keys(env).filter((k) => k.toLowerCase() === 'path');
+    pathKey = matchingKeys.includes('Path') ? 'Path' : matchingKeys.at(-1) ?? 'PATH';
+    for (const k of matchingKeys) {
+      if (k !== pathKey) delete env[k];
+    }
+  }
+
+  const norm = (p: string): string => (platform === 'win32' ? p.toLowerCase() : p);
+  const prependSet = new Set(pathDirs.map(norm));
+  const existing = (env[pathKey] ?? '')
+    .split(delimiter)
+    .filter((entry) => entry.length > 0 && !prependSet.has(norm(entry)));
+  env[pathKey] = [...pathDirs, ...existing].join(delimiter);
+  return env;
+}
+
+/** Codex：通过 @openai/codex-sdk 调用本机 Codex CLI，复用本机 ~/.codex 登录状态 */
 export class CodexAdapter implements AgentAdapter {
   readonly id = 'codex' as const;
 
+  constructor(private readonly locate: () => Promise<CliLocateResult> = () => locateCli('codex')) {}
+
   async health(): Promise<AgentHealth> {
+    const { found, searchedSummary } = await this.locate();
+    if (!found) {
+      return {
+        id: this.id,
+        installed: false,
+        loggedIn: false,
+        label: '未安装',
+        detail: searchedSummary,
+      };
+    }
     const loggedIn = existsSync(join(homedir(), '.codex', 'auth.json')) || !!process.env.OPENAI_API_KEY;
     return {
       id: this.id,
-      installed: true, // SDK 自带 codex 二进制
+      installed: true,
       loggedIn,
-      detail: loggedIn ? '使用本机 Codex 登录' : '未找到 ~/.codex/auth.json，请先登录 Codex',
+      ...(found.version ? { version: found.version } : {}),
+      binPath: found.path,
+      binSource: found.source,
+      detail: loggedIn ? '沿用本机 Codex 登录信息' : '请在终端运行 codex login 后刷新。',
     };
   }
 
   async *run(task: TaskSpec, ctx: RunContext): AsyncIterable<AgentEvent> {
+    const { found } = await this.locate();
+    if (!found) {
+      throw new Error('本机找不到 Codex。请先安装，或在左侧 Agent 面板选择已有路径。');
+    }
+
     const mcpServers: Record<string, { url: string; default_tools_approval_mode: 'approve'; tool_timeout_sec?: number }> = {
       hub: { url: ctx.mcpUrl, default_tools_approval_mode: 'approve' },
     };
@@ -32,7 +145,11 @@ export class CodexAdapter implements AgentAdapter {
         tool_timeout_sec: TEAM_MCP_TIMEOUT_SEC,
       };
     }
+    const codexEnv = buildCodexEnv(found.path);
+    // 注：@openai/codex-sdk 内部 spawn 未透传 windowsHide（SDK 原有行为），本轮不做额外封装处理。
     const codex = new Codex({
+      codexPathOverride: found.path,
+      ...(codexEnv ? { env: codexEnv } : {}),
       // 把平台 MCP 服务注入 Codex 配置（等价于 config.toml 中的 [mcp_servers.hub] / [mcp_servers.team]）
       // default_tools_approval_mode：hub / team 工具无需审批（approvalPolicy=never 时否则会被直接拒绝）
       // network_access：允许沙箱内联网（npm install 等）

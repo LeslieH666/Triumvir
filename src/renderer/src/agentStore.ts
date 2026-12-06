@@ -37,11 +37,13 @@ function set(patch: Partial<State>): void {
 function load(): void {
   if (loaded) return;
   loaded = true;
-  void window.hub.agentIcons().then((icons) => set({ icons }));
-  void window.hub.modelSettings().then((settings) => set({ settings }));
-  void window.hub.agentModels().then((models) => set({ models }));
-  void window.hub.permissionMode().then((permission) => set({ permission }));
-  void window.hub.roleSettings().then((roles) => set({ roles }));
+  // 读取失败时保留默认值（头像回退为字母、模型显示“默认”），不产生未处理的拒绝
+  const ignore = (): void => undefined;
+  void window.hub.agentIcons().then((icons) => set({ icons }), ignore);
+  void window.hub.modelSettings().then((settings) => set({ settings }), ignore);
+  void window.hub.agentModels().then((models) => set({ models }), ignore);
+  void window.hub.permissionMode().then((permission) => set({ permission }), ignore);
+  void window.hub.roleSettings().then((roles) => set({ roles }), ignore);
   // 旧版本「本轮临时换人」留下的记录已不再使用
   localStorage.removeItem('tempRoles');
 }
@@ -70,8 +72,13 @@ export async function setAgentModel(agent: AgentId, choice: ModelChoice): Promis
   set({ settings: await window.hub.setModel(agent, choice) });
 }
 
+/** 强制重新读取模型列表（例如 CLI 路径改动后）；失败时保留旧列表 */
 export async function refreshModels(): Promise<void> {
-  set({ models: await window.hub.agentModels(true) });
+  try {
+    set({ models: await window.hub.agentModels(true) });
+  } catch {
+    // 保留旧数据
+  }
 }
 
 /** 当前选择的模型选项（未选择时为“默认”项） */

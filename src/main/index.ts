@@ -19,8 +19,15 @@ import type {
   Workflow,
 } from '@shared/types';
 import { AvailabilityService } from './agents/availability';
+import {
+  applyCliPathSetting,
+  clearCliCache,
+  configureCliLocator,
+  validateCliPath,
+  type CliAgentId,
+} from './agents/cliLocator';
 import { agentIcons } from './agents/icons';
-import { listModels, resolveModel } from './agents/models';
+import { clearModelsCache, listModels, resolveModel } from './agents/models';
 import { adapters } from './agents/registry';
 import { CheckpointStore } from './checkpoints';
 import { ContextHub, isProjectScope } from './context/store';
@@ -259,6 +266,10 @@ async function bootstrap(): Promise<void> {
   })();
 
   const settings = new SettingsStore(join(dataDir(), 'settings.json'));
+  configureCliLocator({
+    isPackaged: app.isPackaged,
+    getCustomPath: (agent) => settings.cliPath(agent),
+  });
   const remote = new RemoteManager({
     settings,
     getLocalMcpPort: () => mcpActualPort,
@@ -403,7 +414,11 @@ async function bootstrap(): Promise<void> {
   });
 
   // ---- Agent 管理 ----
-  ipcMain.handle('agents:health', () => Promise.all(Object.values(adapters).map((a) => a.health())));
+  // 共享同一轮 CLI 探测（不主动清缓存）；显式刷新统一通过 refresh=true 或 availability(true) 触发一次失效
+  ipcMain.handle('agents:health', (_e, refresh?: boolean) => {
+    if (refresh) clearCliCache();
+    return Promise.all(Object.values(adapters).map((a) => a.health()));
+  });
   ipcMain.handle('agents:icons', () => agentIcons());
   ipcMain.handle('agents:models', (_e, refresh?: boolean) => listModels(!!refresh));
   ipcMain.handle('agents:availability', (_e, refresh?: boolean) => availability.get(!!refresh));
@@ -439,6 +454,35 @@ async function bootstrap(): Promise<void> {
     if (!['auto', 'manual'].includes(r?.mode) || !vals.every((v) => ids.includes(v)))
       throw new Error('无法保存分工，请重新选择成员');
     return settings.setRoles({ mode: r.mode, manual: r.manual });
+  });
+  ipcMain.handle('settings:cliPaths', () => settings.cliPaths());
+  ipcMain.handle('settings:setCliPath', (_e, agent: CliAgentId, filePath: string | null) =>
+    applyCliPathSetting(agent, filePath, {
+      validate: validateCliPath,
+      savePath: (a, p) => settings.setCliPath(a, p),
+      clearCache: (a) => {
+        clearCliCache(a);
+        clearModelsCache();
+      },
+      // 先 invalidate 递增代数（使旧在途探测失效），再用 get(false) 触发新一代探测并等待完成，
+      // 避免再次无差别清空另一家 Agent 的 CLI 缓存
+      refreshAvailability: async () => {
+        availability.invalidate();
+        await availability.get(false);
+      },
+    }),
+  );
+  ipcMain.handle('settings:pickCliPath', async (_e, agent: CliAgentId) => {
+    if (agent !== 'claude' && agent !== 'codex') {
+      throw new Error('请选择 Claude Code 或 Codex。');
+    }
+    const label = agent === 'claude' ? 'Claude Code' : 'Codex';
+    const r = await dialog.showOpenDialog(win ?? undefined!, {
+      title: `选择 ${label} 的程序文件`,
+      properties: IS_MAC ? ['openFile', 'showHiddenFiles', 'treatPackageAsDirectory'] : ['openFile'],
+      ...(process.platform === 'win32' ? { filters: [{ name: '可执行文件', extensions: ['exe'] }] } : {}),
+    });
+    return r.canceled ? null : (r.filePaths[0] ?? null);
   });
   ipcMain.handle('settings:projectRoles', (_e, ws: string) => settings.projectRoles(ws) ?? null);
   ipcMain.handle('settings:projectScope', async (_e, workspace: string) => {

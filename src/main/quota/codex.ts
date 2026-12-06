@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { AgentQuota, QuotaGroup } from '@shared/types';
-import { codexBinary } from '../agents/models';
+import { locateCli } from '../agents/cliLocator';
 
 interface CodexWindow {
   usedPercent?: number;
@@ -155,7 +155,7 @@ async function readLatestRollout(signal: AbortSignal): Promise<AgentQuota | unde
 }
 
 export async function fetchCodexQuota(signal: AbortSignal): Promise<AgentQuota> {
-  const bin = codexBinary();
+  const bin = (await locateCli('codex')).found?.path ?? null;
   if (bin) {
     try {
       // 给日志回退留出时间，整家查询仍受外层 10 秒上限限制。
@@ -175,7 +175,7 @@ export async function fetchCodexQuota(signal: AbortSignal): Promise<AgentQuota> 
   }
   return {
     agent: 'codex', ok: false,
-    error: bin ? '获取失败，请在终端运行 codex login 后刷新' : '未找到 Codex 运行时，请重装依赖',
+    error: bin ? '获取失败，请在终端运行 codex login 后刷新' : '本机找不到 Codex。请先安装，或在左侧 Agent 面板选择已有路径。',
     fetchedAt: Date.now(),
   };
 }

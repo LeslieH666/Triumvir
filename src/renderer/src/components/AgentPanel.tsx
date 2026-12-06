@@ -1,18 +1,27 @@
-import { useEffect, useState } from 'react';
-import { AGENT_LABELS, type AgentHealth } from '@shared/types';
+import { useEffect, useRef, useState } from 'react';
+import { AGENT_LABELS, type AgentAvailability, type AgentHealth, type AgentId, type CliPathSettings } from '@shared/types';
 import { Button, Card, Section, StatusDot } from '../ui';
 import { AgentAvatar } from './AgentAvatar';
 import { ModelRow } from './ModelPicker';
 import { QuotaMeter } from './QuotaMeter';
 import { refreshQuota } from '../quotaStore';
+import { refreshModels } from '../agentStore';
 import { availabilityShort, launchAgent, refreshAvailability, useAvailability } from '../availabilityStore';
 import { CONN_LABELS, connState, hostLabel, useRemote } from '../remoteStore';
 import { LOCAL_HOST } from '../workspaceUri';
 import { CopyButton, maskMcpUrl } from './CopyButton';
+import { CliSetup } from './CliSetup';
+import { isCliAgent } from '../cliApi';
+
+const AGENT_ORDER: AgentId[] = ['claude', 'codex', 'antigravity'];
 
 export function AgentPanel(): React.JSX.Element {
-  const [health, setHealth] = useState<AgentHealth[]>([]);
+  // null：尚未读到（加载中或失败）；失败时不保留旧数据，避免显示过时状态
+  const [health, setHealth] = useState<AgentHealth[] | null>(null);
+  const [healthError, setHealthError] = useState(false);
+  const healthSeq = useRef(0);
   const [mcpUrl, setMcpUrl] = useState('');
+  const [cliPaths, setCliPaths] = useState<CliPathSettings>({});
   const { map, launching } = useAvailability();
   const [launchError, setLaunchError] = useState<string | null>(null);
   // 运行位置为远程设备时，状态与额度来自该设备（§9）
@@ -20,20 +29,48 @@ export function AgentPanel(): React.JSX.Element {
   const remote = location !== LOCAL_HOST;
   const remoteState = connState(statuses[location]);
 
-  const refresh = (): void => {
-    void window.hub.agentsHealth().then(setHealth);
+  /** 本机健康状态；只采用最后一次请求的结果 */
+  const refreshLocal = (): void => {
+    const seq = ++healthSeq.current;
+    setHealthError(false);
+    void window.hub.agentsHealth().then(
+      (h) => {
+        if (seq !== healthSeq.current) return;
+        setHealth(h);
+      },
+      () => {
+        if (seq !== healthSeq.current) return;
+        setHealth(null);
+        setHealthError(true);
+      },
+    );
+    void window.hub.getCliPaths().then(setCliPaths, () => undefined);
   };
-  // 手动刷新时连同额度一起强制重查；首次加载由额度存储自行完成
+  // 手动刷新时连同额度一起强制重查；首次加载由额度存储自行完成。远程位置不探测本机
   const refreshAll = (): void => {
-    refresh();
+    if (!remote) refreshLocal();
     void refreshQuota();
     void refreshAvailability();
   };
+  // 路径改动后本机 CLI 变了：状态、额度、可用性和模型列表都要重新读取
+  const onCliChanged = (): void => {
+    refreshAll();
+    void refreshModels();
+  };
 
   useEffect(() => {
-    refresh();
     void window.hub.appInfo().then((i) => setMcpUrl(i.mcpUrl));
   }, []);
+  // 首次加载、以及从远程切回本机时读取本机状态；远程位置不探测本机
+  useEffect(() => {
+    if (!remote) refreshLocal();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [remote]);
+
+  // 远程：按该设备的可用性列出（后端没有远程的版本 / 路径信息）；本机：按本机健康列表
+  const rows: Row[] = remote
+    ? AGENT_ORDER.map((id) => ({ id, avail: map?.[id] }))
+    : (health ?? []).map((h) => ({ id: h.id, h, avail: map?.[h.id] }));
 
   return (
     <Section
@@ -51,24 +88,29 @@ export function AgentPanel(): React.JSX.Element {
             : `${hostLabel(hosts, location)}${CONN_LABELS[remoteState]}，暂时无法读取远程的状态与额度。`}
         </div>
       )}
-      {health.map((h) => {
-        const avail = map?.[h.id];
-        const ok = avail ? avail.state === 'ready' : remote ? false : h.installed && h.loggedIn;
+      {!remote && healthError && (
+        <div className="agent-load-error small" role="alert">
+          <span>状态获取失败。</span>
+          <Button variant="link" onClick={refreshAll}>
+            重试
+          </Button>
+        </div>
+      )}
+      {!remote && !health && !healthError && <div className="agent-why small">正在检测…</div>}
+      {rows.map(({ id, h, avail }) => {
+        const ok = remote ? avail?.state === 'ready' : avail ? avail.state === 'ready' : !!h && h.installed && h.loggedIn;
+        // 本机 CLI 的路径设置只作用于本机；远程设备使用它自己的 CLI，不显示本机的安装引导
+        const cli = !remote && h && isCliAgent(id) ? id : null;
+        const missing = cli !== null && !h?.installed;
         return (
-          <Card key={h.id} padding="sm" className={`agent-card ${ok ? '' : 'is-unavailable'}`}>
-            <div className="agent-row" title={avail?.detail ?? h.detail}>
+          <Card key={id} padding="sm" className={`agent-card ${ok ? '' : 'is-unavailable'}`}>
+            <div className="agent-row" title={avail?.detail ?? h?.detail}>
               <span className="agent-avatar-wrap">
-                <AgentAvatar agent={h.id} />
+                <AgentAvatar agent={id} />
                 <StatusDot tone={ok ? 'ok' : 'warn'} />
               </span>
-              <span className="agent-name">{AGENT_LABELS[h.id]}</span>
-              <span className="agent-state">
-                {avail && avail.state !== 'ready'
-                  ? availabilityShort(avail)
-                  : remote && !avail
-                    ? '未知'
-                    : (h.label ?? (!h.installed ? '未安装' : !h.loggedIn ? '未登录' : '就绪'))}
-              </span>
+              <span className="agent-name">{AGENT_LABELS[id]}</span>
+              <span className="agent-state">{stateText(avail, h, remote)}</span>
               {avail?.canLaunch && avail.state === 'not-running' && (
                 <Button
                   size="sm"
@@ -76,16 +118,17 @@ export function AgentPanel(): React.JSX.Element {
                   disabled={launching !== null}
                   onClick={() => {
                     setLaunchError(null);
-                    void launchAgent(h.id).catch((err: unknown) => setLaunchError(err instanceof Error ? err.message : String(err)));
+                    void launchAgent(id).catch((err: unknown) => setLaunchError(err instanceof Error ? err.message : String(err)));
                   }}
                 >
-                  {launching === h.id ? '启动中…' : '启动'}
+                  {launching === id ? '启动中…' : '启动'}
                 </Button>
               )}
             </div>
-            {avail && avail.state !== 'ready' && avail.detail && <div className="agent-why small">{avail.detail}</div>}
-            <ModelRow agent={h.id} compact />
-            <QuotaMeter agent={h.id} />
+            {!missing && avail && avail.state !== 'ready' && avail.detail && <div className="agent-why small">{avail.detail}</div>}
+            {cli && h && <CliSetup health={h} agent={cli} customPath={cliPaths[cli]} onChanged={onCliChanged} />}
+            {!missing && <ModelRow agent={id} compact />}
+            {!missing && <QuotaMeter agent={id} />}
           </Card>
         );
       })}
@@ -93,6 +136,20 @@ export function AgentPanel(): React.JSX.Element {
       <McpAddress url={mcpUrl} />
     </Section>
   );
+}
+
+interface Row {
+  id: AgentId;
+  h?: AgentHealth;
+  avail?: AgentAvailability;
+}
+
+/** 卡片右侧的状态文字；远程只看该设备的可用性，不回退到本机的健康状态 */
+export function stateText(avail: AgentAvailability | undefined, h: AgentHealth | undefined, remote: boolean): string {
+  if (avail && avail.state !== 'ready') return availabilityShort(avail);
+  if (remote) return avail ? '就绪' : '未知';
+  if (!h) return '未知';
+  return h.label ?? (!h.installed ? '未安装' : !h.loggedIn ? '未登录' : '就绪');
 }
 
 /** 共享上下文 MCP 地址：地址含主 token，只显示主机:端口与打码的 token，完整地址通过复制获取 */

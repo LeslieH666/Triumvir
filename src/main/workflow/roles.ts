@@ -178,7 +178,7 @@ export function remapRoles(
     return {
       ok: false,
       unavailable,
-      error: `当前没有可用成员（${unavailableSummary()}），请先登录、启动应用或等待额度重置后再试。`,
+      error: `当前没有可用成员（${unavailableSummary()}）。请查看 Agent 面板，恢复任一成员后再试。`,
     };
   }
 
@@ -192,7 +192,7 @@ export function remapRoles(
     return {
       ok: false,
       unavailable,
-      error: `对话模式需要 Claude 或 Codex 担任统筹（当前不可用：${unavailableSummary()}）。请先登录 Claude/Codex，或改用工作流模式。`,
+      error: `对话需要 Claude 或 Codex 担任统筹（${unavailableSummary()}）。请在 Agent 面板恢复其中一位，或改用工作流模式。`,
     };
   }
 

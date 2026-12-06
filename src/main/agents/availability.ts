@@ -13,6 +13,7 @@ import {
 } from '@shared/types';
 import type { QuotaService } from '../quota';
 import { clearDiscoveryCache, discover, findAntigravityApp } from './antigravity';
+import { clearCliCache } from './cliLocator';
 import { adapters } from './registry';
 
 const HEALTH_CACHE_MS = 30_000;
@@ -29,7 +30,7 @@ export function deriveAvailability(health: AgentHealth, quota?: AgentQuota): Age
     return {
       agent,
       state: 'not-installed',
-      detail: health.detail ?? `${label} 未安装`,
+      detail: health.detail ?? `${label} 未安装，安装后请刷新。`,
     };
   }
 
@@ -76,18 +77,40 @@ export function deriveAvailability(health: AgentHealth, quota?: AgentQuota): Age
   };
 }
 
+export interface AvailabilityServiceDeps {
+  /** 可选：单测注入各 Agent health 探测函数 */
+  healthCheckers?: Record<AgentId, () => Promise<AgentHealth>>;
+  /** 可选：强制刷新时清理上游缓存（默认清理 Antigravity 与 CLI 定位缓存） */
+  onRefresh?: () => void;
+}
+
 /**
  * Agent 可用性服务：结合 adapters.health() 与 QuotaService 推导五级状态。
  * health 与 quota 各自维护独立 TTL：quota 推送更新不会延长陈旧 health 的缓存期限。
+ * 使用代数计数（gen）防止旧的在途探测结果在强制刷新或失效后写回缓存或推送旧状态。
  */
 export class AvailabilityService extends EventEmitter<{ change: [AvailabilityMap] }> {
   private healthCache?: { value: Record<AgentId, AgentHealth>; at: number };
   private quotaCache?: QuotaMap;
   private lastMap?: AvailabilityMap;
-  private pending?: Promise<AvailabilityMap>;
+  private gen = 0;
+  private pending?: { gen: number; promise: Promise<AvailabilityMap> };
+  private readonly healthCheckers: Record<AgentId, () => Promise<AgentHealth>>;
+  private readonly onRefresh: () => void;
 
-  constructor(private readonly quota: QuotaService) {
+  constructor(private readonly quota: QuotaService, deps: AvailabilityServiceDeps = {}) {
     super();
+    this.healthCheckers = deps.healthCheckers ?? {
+      claude: () => adapters.claude.health(),
+      codex: () => adapters.codex.health(),
+      antigravity: () => adapters.antigravity.health(),
+    };
+    this.onRefresh =
+      deps.onRefresh ??
+      (() => {
+        clearDiscoveryCache();
+        clearCliCache();
+      });
     this.quota.on('change', (q) => {
       this.quotaCache = q;
       if (!this.healthCache) return;
@@ -97,21 +120,37 @@ export class AvailabilityService extends EventEmitter<{ change: [AvailabilityMap
     });
   }
 
-  /** 使 health 缓存失效（例如认证/连接失败时主动重测） */
+  /** 使 health 缓存与任何在途探测失效（例如认证/路径变更/连接失败时主动重测） */
   invalidate(): void {
+    this.gen += 1;
     this.healthCache = undefined;
+    this.pending = undefined;
   }
 
   async get(refresh = false): Promise<AvailabilityMap> {
-    const healthFresh = !refresh && this.healthCache && Date.now() - this.healthCache.at < HEALTH_CACHE_MS;
-    if (healthFresh && this.lastMap) {
-      return this.lastMap;
-    }
-    if (this.pending) return this.pending;
-    this.pending = this.probe(refresh).finally(() => {
+    if (refresh) {
+      // 强制刷新：递增代数让在途探测失效，不再复用旧 pending
+      this.gen += 1;
+      this.healthCache = undefined;
       this.pending = undefined;
+    } else {
+      const healthFresh = this.healthCache && Date.now() - this.healthCache.at < HEALTH_CACHE_MS;
+      if (healthFresh && this.lastMap) {
+        return this.lastMap;
+      }
+      if (this.pending && this.pending.gen === this.gen) {
+        return this.pending.promise;
+      }
+    }
+
+    const myGen = this.gen;
+    const promise = this.probe(refresh, myGen).finally(() => {
+      if (this.pending?.promise === promise) {
+        this.pending = undefined;
+      }
     });
-    return this.pending;
+    this.pending = { gen: myGen, promise };
+    return promise;
   }
 
   /** 启动未运行的 Agent 应用（目前支持 Antigravity），轮询 discover 直到就绪（60s 总超时） */
@@ -163,12 +202,14 @@ export class AvailabilityService extends EventEmitter<{ change: [AvailabilityMap
     throw new Error('启动 Antigravity 超时（60 秒），请手动打开 Antigravity 后重试');
   }
 
-  private async probe(refresh: boolean): Promise<AvailabilityMap> {
-    if (refresh) clearDiscoveryCache();
+  private async probe(refresh: boolean, myGen: number): Promise<AvailabilityMap> {
+    if (refresh) {
+      this.onRefresh();
+    }
     const [claudeH, codexH, agH, quotaMap] = await Promise.all([
-      adapters.claude.health(),
-      adapters.codex.health(),
-      adapters.antigravity.health(),
+      this.healthCheckers.claude(),
+      this.healthCheckers.codex(),
+      this.healthCheckers.antigravity(),
       this.quota.get(false).catch(() => this.quotaCache),
     ]);
     const healths: Record<AgentId, AgentHealth> = {
@@ -176,9 +217,13 @@ export class AvailabilityService extends EventEmitter<{ change: [AvailabilityMap
       codex: codexH,
       antigravity: agH,
     };
+    const next = this.buildMap(healths, quotaMap ?? this.quotaCache);
+    // 代数已变更：禁止过期探测写回缓存或推送旧状态
+    if (myGen !== this.gen) {
+      return this.lastMap ?? next;
+    }
     this.healthCache = { value: healths, at: Date.now() };
     if (quotaMap) this.quotaCache = quotaMap;
-    const next = this.buildMap(healths, this.quotaCache);
     this.commit(next);
     return next;
   }

@@ -1,4 +1,4 @@
-import type { UpdateSettings, UpdateStatus, RemoteCheck, RemoteDirEntry, RemoteHost, RemoteHostPatch, RemoteHostUsage, RemoteStatus, FileChange, CheckoutResult, ForkOptions, LifecycleSettings, RewindPreview, RunsGetOptions, TrashItem, AgentHealth, AgentId, AgentModels, AvailabilityMap, ChatSendOptions, ChatSendResult, ContextEntry, ContextWriteResult, ModelChoice, ModelSettings, PermissionMode, QuotaMap, RoleAssignment, RoleScores, RoleSettings, RunDetail, RunEvent, RunSummary, ThemeMode, Workflow } from '../shared/types';
+import type { CliPathSettings, UpdateSettings, UpdateStatus, RemoteCheck, RemoteDirEntry, RemoteHost, RemoteHostPatch, RemoteHostUsage, RemoteStatus, FileChange, CheckoutResult, ForkOptions, LifecycleSettings, RewindPreview, RunsGetOptions, TrashItem, AgentHealth, AgentId, AgentModels, AvailabilityMap, ChatSendOptions, ChatSendResult, ContextEntry, ContextWriteResult, ModelChoice, ModelSettings, PermissionMode, QuotaMap, RoleAssignment, RoleScores, RoleSettings, RunDetail, RunEvent, RunSummary, ThemeMode, Workflow } from '../shared/types';
 
 /** 与 NodeJS.Platform 相同的取值；renderer 的 tsconfig 不含 node 类型，故在此展开 */
 export type HubPlatform =
@@ -21,6 +21,12 @@ export interface HubApi {
   setPermissionMode(mode: PermissionMode): Promise<PermissionMode>;
   roleSettings(): Promise<RoleSettings>;
   setRoleSettings(r: RoleSettings): Promise<RoleSettings>;
+  /** 本机 CLI 自定义路径设置（Claude / Codex） */
+  getCliPaths(): Promise<CliPathSettings>;
+  /** 校验并保存自定义 CLI 路径（传 null 清除），保存后清缓存并刷新可用性 */
+  setCliPath(agent: 'claude' | 'codex', path: string | null): Promise<{ ok: boolean; version?: string; error?: string }>;
+  /** 打开系统文件选择框以选择本机 CLI 可执行文件 */
+  pickCliPath(agent: 'claude' | 'codex'): Promise<string | null>;
   /** 某个项目最近一次方案评审得出的分工 */
   projectRoles(workspace: string): Promise<{ roles: RoleAssignment; scores?: RoleScores; at: number } | null>;
   /** scope：对话任务的 runId、project-<projectId>；省略为全局 */

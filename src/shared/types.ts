@@ -35,6 +35,13 @@ export interface AgentQuota {
 
 export type QuotaMap = Record<AgentId, AgentQuota>;
 
+export type CliBinSource = 'custom' | 'env' | 'path' | 'desktop-app' | 'common';
+
+export interface CliPathSettings {
+  claude?: string;
+  codex?: string;
+}
+
 export interface AgentHealth {
   id: AgentId;
   installed: boolean;
@@ -43,6 +50,10 @@ export interface AgentHealth {
   /** 覆盖默认状态文字（如“未运行”） */
   label?: string;
   detail?: string;
+  /** 实际使用的可执行文件路径 */
+  binPath?: string;
+  /** 可执行文件的发现来源 */
+  binSource?: CliBinSource;
 }
 
 /** 各家 Agent 输出统一后的事件 */

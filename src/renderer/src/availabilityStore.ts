@@ -94,7 +94,10 @@ export const isReady = (a?: AgentAvailability): boolean => !a || a.state === 're
 
 /** 给用户看的不可用原因，如“Gemini 未运行” */
 export function availabilityReason(a: AgentAvailability): string {
-  return a.detail || `${AGENT_LABELS[a.agent]} ${AVAILABILITY_LABELS[a.state]}`;
+  const fallback = `${AGENT_LABELS[a.agent]} ${AVAILABILITY_LABELS[a.state]}`;
+  // 检测详情由 Agent 卡片展示，这里只显示简短状态。
+  if (a.state === 'not-installed') return fallback;
+  return a.detail || fallback;
 }
 
 /** 简短状态文字（就绪时为空）：如“未运行”“额度已用完 · 14:30 重置” */

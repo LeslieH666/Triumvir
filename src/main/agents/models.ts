@@ -1,15 +1,14 @@
 import { execFile } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
+import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import type { AgentId, AgentModels, EffortOption, ModelChoice, ModelOption } from '@shared/types';
 import { languageServerCall, type Endpoint } from './antigravity';
+import { locateCli } from './cliLocator';
 
 const execFileP = promisify(execFile);
-const requireFromHere = createRequire(import.meta.url);
 
 const EFFORT_LABEL: Record<string, string> = {
   minimal: '最低',
@@ -31,6 +30,11 @@ const GEMINI_FALLBACK: ModelOption[] = [
 ];
 
 let cache: Promise<AgentModels> | null = null;
+
+/** 清除模型列表缓存（如 CLI 路径变更后触发重新读取） */
+export function clearModelsCache(): void {
+  cache = null;
+}
 
 /** 列出三家可选模型与思考强度，均从各自运行时实时读取；结果缓存，refresh 时重新读取 */
 export function listModels(refresh = false): Promise<AgentModels> {
@@ -61,13 +65,19 @@ export async function resolveModel(agent: AgentId, choice: ModelChoice | undefin
 // ---------- Claude ----------
 
 async function claudeModels(): Promise<ModelOption[]> {
+  const fallback: ModelOption[] = [{ value: '', label: '默认', description: '跟随 Claude 设置' }];
+  const { found } = await locateCli('claude');
+  if (!found) return fallback;
   // 不发送任何提示词：只启动运行时、读取模型列表后关闭
   let release!: () => void;
   const hold = new Promise<void>((r) => (release = r));
   async function* prompt(): AsyncGenerator<never> {
     await hold;
   }
-  const q = query({ prompt: prompt(), options: { settingSources: [] } });
+  const q = query({
+    prompt: prompt(),
+    options: { settingSources: [], pathToClaudeCodeExecutable: found.path },
+  });
   try {
     const list = await withTimeout(q.supportedModels(), 20000);
     return list.map((m) => ({
@@ -77,7 +87,7 @@ async function claudeModels(): Promise<ModelOption[]> {
       efforts: m.supportsEffort ? m.supportedEffortLevels?.map(effort) : undefined,
     }));
   } catch {
-    return [{ value: '', label: '默认', description: '跟随 Claude 设置' }];
+    return fallback;
   } finally {
     release();
     q.close();
@@ -87,7 +97,7 @@ async function claudeModels(): Promise<ModelOption[]> {
 // ---------- Codex ----------
 
 async function codexModels(): Promise<ModelOption[]> {
-  const bin = codexBinary();
+  const bin = (await locateCli('codex')).found?.path ?? null;
   const fallback: ModelOption[] = [{ value: '', label: '默认', description: '跟随 Codex 设置' }];
   if (!bin) return fallback;
   try {
@@ -133,23 +143,6 @@ function codexConfiguredModel(): string | undefined {
   } catch {
     return undefined;
   }
-}
-
-/** SDK 自带的 codex 二进制：node_modules/@openai/codex-<平台>-<架构>/vendor/<triple>/bin/codex */
-export function codexBinary(): string | null {
-  try {
-    const sdkRequire = createRequire(import.meta.resolve('@openai/codex-sdk'));
-    const codexRequire = createRequire(sdkRequire.resolve('@openai/codex/package.json'));
-    const pkgDir = dirname(codexRequire.resolve(`@openai/codex-${process.platform}-${process.arch}/package.json`));
-    const vendor = join(pkgDir, 'vendor');
-    for (const triple of readdirSync(vendor)) {
-      const bin = join(vendor, triple, 'bin', process.platform === 'win32' ? 'codex.exe' : 'codex');
-      if (existsSync(bin)) return bin;
-    }
-  } catch {
-    // 找不到平台包
-  }
-  return null;
 }
 
 // ---------- Gemini（Antigravity） ----------

@@ -359,6 +359,17 @@ div.model-row.compact select { padding: 4px 6px; font-size: var(--text-sm); back
 .agent-mcp-label { flex: 1; white-space: nowrap; }
 .agent-mcp-copy { margin-right: -6px; }
 .agent-mcp-url { font-family: var(--font-mono); color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.agent-cli { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.agent-cli-text { color: var(--text-2); line-height: 1.5; overflow-wrap: anywhere; }
+.agent-cli-text.muted { color: var(--text-3); }
+.agent-cli-cmd { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.agent-cli-cmd code { flex: 1; min-width: 0; padding: 3px 6px; border-radius: var(--radius-sm); background: var(--bg-sunken); font-family: var(--font-mono); font-size: var(--text-xs); color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; user-select: text; }
+.agent-cli-or { flex-shrink: 0; }
+.agent-cli-copy { flex-shrink: 0; margin-right: -6px; }
+.agent-cli-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; margin-top: 2px; }
+.agent-cli-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 8px; min-width: 0; font-size: var(--text-xs); color: var(--text-3); }
+.agent-cli-info { flex: 0 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: default; }
+.agent-cli-error { color: var(--danger); line-height: 1.5; overflow-wrap: anywhere; }
 .inspector-meta { font-size: var(--text-xs); color: var(--text-3); line-height: 1.6; }
 .history-more { margin-left: 24px; }
 .library-main { min-width: 0; min-height: 0; overflow: hidden; background: var(--bg-app); display: flex; }
@@ -563,6 +574,7 @@ div.model-row.compact select { padding: 4px 6px; font-size: var(--text-sm); back
 .role-row select.is-unavailable { color: var(--text-3); }
 .role-temp { color: var(--warn); display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
 .agent-why { color: var(--text-3); line-height: 1.5; }
+.agent-load-error { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 6px; color: var(--danger); line-height: 1.5; }
 
 /* 共享上下文 */
 .context-empty { padding: 8px 2px; }

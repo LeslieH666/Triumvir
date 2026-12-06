@@ -1,6 +1,7 @@
 import {
   DEFAULT_ROLES,
   type AgentId,
+  type CliPathSettings,
   type LifecycleSettings,
   type ModelChoice,
   type ModelSettings,
@@ -69,6 +70,8 @@ interface Settings {
   remoteHostBindings?: Record<string, RemoteHostBinding>;
   /** 应用内增量更新设置 */
   update?: UpdateSettings;
+  /** 用户指定的本机 CLI 路径（Claude / Codex） */
+  cliPaths?: CliPathSettings;
 }
 
 /** 平台设置（每个 Agent 的模型与思考强度、外观、生命周期与工作区头指针），存于 userData/settings.json */
@@ -129,6 +132,31 @@ export class SettingsStore {
     this.data.roles = r;
     this.write();
     return r;
+  }
+
+  cliPaths(): CliPathSettings {
+    const raw = this.data.cliPaths;
+    const out: CliPathSettings = {};
+    if (typeof raw?.claude === 'string' && raw.claude.trim()) out.claude = raw.claude.trim();
+    if (typeof raw?.codex === 'string' && raw.codex.trim()) out.codex = raw.codex.trim();
+    return out;
+  }
+
+  cliPath(agent: 'claude' | 'codex'): string | undefined {
+    const val = this.data.cliPaths?.[agent];
+    return typeof val === 'string' && val.trim() ? val.trim() : undefined;
+  }
+
+  setCliPath(agent: 'claude' | 'codex', filePath: string | null): CliPathSettings {
+    const next: CliPathSettings = this.cliPaths();
+    if (filePath === null || !filePath.trim()) {
+      delete next[agent];
+    } else {
+      next[agent] = filePath.trim();
+    }
+    this.data.cliPaths = Object.keys(next).length ? next : undefined;
+    this.write();
+    return { ...next };
   }
 
   projectRoles(workspace: string): ProjectRoles | undefined {
