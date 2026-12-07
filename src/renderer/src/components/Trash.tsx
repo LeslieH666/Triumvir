@@ -181,7 +181,7 @@ export function TrashEntry(): React.JSX.Element {
   const [open, setOpen] = useState(false);
   return (
     <>
-      <button type="button" className="sidebar-foot-btn" title="回收站：删除的对话保留 7 天" onClick={() => setOpen(true)}>
+      <button type="button" className="sidebar-foot-btn" title="打开回收站" onClick={() => setOpen(true)}>
         <Icon name="trash" size={13} />
         <span>回收站</span>
       </button>

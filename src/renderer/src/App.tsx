@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   addEdge,
   Background,
@@ -15,15 +15,15 @@ import {
 } from '@xyflow/react';
 import { AGENT_LABELS, type AgentId, type ChatSendOptions, type RoleAssignment, type RoleScores, type NodeRunState, type RunKind, type RunSummary, type TaskFailReason, type Workflow, type WorkflowNodeData } from '@shared/types';
 import { AgentAvatar } from './components/AgentAvatar';
-import { AgentPanel } from './components/AgentPanel';
 import { ChatView, type ChatNodeInfo } from './components/ChatView';
 import { baseName } from './platform';
 import { ContextPanel } from './components/ContextPanel';
-import { RolePanel } from './components/RolePanel';
+import { TeamPanel } from './components/TeamPanel';
+import { SettingsView, type SettingsCategory } from './components/SettingsView';
 import { FlowNode, type FlowNodeData } from './components/FlowNode';
 import { HistorySidebar } from './components/HistorySidebar';
-import { ActionCard, Banner, Button, Chip, Icon, IconButton, Pill, RoundButton, Section, Segmented, StatusDot, nodeTone, runTone } from './ui';
-import { ThemePanel, ThemeToggle } from './components/ThemeSwitch';
+import { ActionCard, Banner, Button, Capped, Chip, Icon, IconButton, Pill, ResizeHandle, RoundButton, Section, Segmented, StatusDot, clamp, focusInLayer, isComposing, nodeTone, runTone, usePersisted } from './ui';
+import { ThemeToggle } from './components/ThemeSwitch';
 import { Inspector } from './components/Inspector';
 import { RunLog } from './components/RunLog';
 import { Gallery } from './ui/Gallery';
@@ -32,13 +32,12 @@ import { FAIL_REASON_LABELS, FAIL_REASON_SHORT, isMemberTask, type TaskResultInf
 import { availabilityReason, expectedLead, useAvailability } from './availabilityStore';
 import { RewindDialog, type RewindRequest } from './components/RewindDialog';
 import { BranchSwitcher, CheckoutDialog, WorkspaceHeadBanner } from './components/Branches';
-import { LifecyclePanel } from './components/LifecyclePanel';
-import { UpdateEntry, UpdatePanel } from './components/Update';
+import { UpdateEntry } from './components/Update';
 import { TrashEntry } from './components/Trash';
 import { branchFamily, descendants, sameFamily } from './run/branches';
 import { DevicePicker } from './components/DevicePicker';
 import { ConnectWizard } from './components/ConnectWizard';
-import { AddDeviceDialog, DevicePanel } from './components/Devices';
+import { AddDeviceDialog } from './components/Devices';
 import { DeviceManager } from './components/DeviceManager';
 import { RemoteBrowser } from './components/RemoteBrowser';
 import { RemoteConnBanner } from './components/RemoteConnBanner';
@@ -46,8 +45,13 @@ import { CONN_LABELS, connState, hostLabel, isConnected, setLocation, useRemote 
 import { LOCAL_HOST, hostOf, isRemote, parseWorkspace } from './workspaceUri';
 
 type RFNode = Node<FlowNodeData>;
-type LeftTab = 'history' | 'resources';
-type MainView = 'chat' | 'canvas' | 'library';
+/** 工作视图（持久化，重启后恢复）与整页视图（组件库 / 设置，不持久化，叠在工作视图之上） */
+type WorkView = 'chat' | 'canvas';
+type Overlay = 'library' | 'settings';
+type MainView = WorkView | Overlay;
+export const isWorkView = (v: string): v is WorkView => v === 'chat' || v === 'canvas';
+/** 右栏宽度（px）：拖动左边缘调整，双击恢复默认 */
+const RIGHTBAR = { min: 280, max: 560, default: 300 };
 const nodeTypes = { agent: FlowNode, human: FlowNode };
 /** 适配视图时四周留白（像素）：顶部让出查看提示，底部让出操作坞 */
 /** 对话所在设备：记录的 host，旧记录按工作区 URI 推断 */
@@ -57,15 +61,13 @@ const CANVAS_LOCAL_ONLY = '工作流画布暂只支持在此计算机运行。�
 /** 远程目录浏览的用途：新对话的项目 / 新建项目 / 重新定位失效的项目 */
 type BrowseIntent = { host: string; mode: 'chat' | 'project' | 'relocate'; oldWs?: string; initialPath?: string };
 
-const FIT = { padding: { top: 72, right: 56, bottom: 150, left: 56 }, maxZoom: 1.05 };
-
-function usePersisted<T extends string | boolean | string[]>(key: string, initial: T): [T, (v: T) => void] {
-  const [v, setV] = useState<T>(() => {
-    const raw = localStorage.getItem(key);
-    return raw === null ? initial : (JSON.parse(raw) as T);
-  });
-  return [v, (nv: T) => (localStorage.setItem(key, JSON.stringify(nv)), setV(nv))];
+/** ⌘,（macOS）/ Ctrl+,（其他平台） */
+export function isSettingsShortcut(e: Pick<KeyboardEvent, 'key' | 'metaKey' | 'ctrlKey' | 'altKey' | 'shiftKey'>, platform: string): boolean {
+  if (e.key !== ',' || e.altKey || e.shiftKey) return false;
+  return platform === 'darwin' ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
 }
+
+const FIT = { padding: { top: 72, right: 56, bottom: 150, left: 56 }, maxZoom: 1.05 };
 
 export function App(): React.JSX.Element {
   // ---- 工作流编辑 ----
@@ -76,10 +78,45 @@ export function App(): React.JSX.Element {
   const [saved, setSaved] = useState(true);
 
   // ---- 布局 ----
-  const [leftTab, setLeftTab] = usePersisted<LeftTab>('leftTab', 'history');
   const [leftCollapsed, setLeftCollapsed] = usePersisted<boolean>('leftCollapsed', false);
-  // 主区域：对话（与 Claude 交流）或画布（编排工作流）
-  const [mainView, setMainView] = usePersisted<MainView>('mainView', 'chat');
+  // 主区域：对话（与 Claude 交流）、画布（编排工作流），或整页的组件库 / 设置。
+  // 只持久化工作视图；旧版本存下的 'settings' / 'library' 会回退为对话
+  const [workView, setWorkView] = usePersisted<WorkView>('mainView', 'chat', isWorkView);
+  const [overlay, setOverlay] = useState<Overlay | null>(null);
+  const mainView: MainView = overlay ?? workView;
+  const setMainView = useCallback(
+    (v: MainView) => {
+      if (isWorkView(v)) {
+        setWorkView(v);
+        setOverlay(null);
+      } else setOverlay(v);
+    },
+    [setWorkView],
+  );
+  const [rightWidth, setRightWidth] = usePersisted<number>('rightbarWidth', RIGHTBAR.default);
+  const [settingsCategory, setSettingsCategory] = usePersisted<string>('settingsCategory', 'general');
+  const openSettings = useCallback(
+    (c?: SettingsCategory) => {
+      if (c) setSettingsCategory(c);
+      setOverlay('settings');
+    },
+    [setSettingsCategory],
+  );
+  /** 关闭设置 / 组件库：回到进入前的工作视图（对话或画布） */
+  const closeOverlay = useCallback(() => setOverlay(null), []);
+  // ⌘,（macOS）/ Ctrl+,（Windows）打开设置；输入法组字中、焦点在弹窗里时不触发（普通输入框里可以）
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent): void => {
+      if (!isSettingsShortcut(e, window.hub.platform)) return;
+      if (e.defaultPrevented || isComposing(e) || focusInLayer() || document.querySelector('[aria-modal="true"]')) return;
+      e.preventDefault();
+      openSettings();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [openSettings]);
+  /** 共享上下文：在区块内点击或展开时递增，ContextPanel 据此清除当前层的新写入提示 */
+  const [contextSeen, setContextSeen] = useState(0);
 
   // ---- 运行历史 & 当前查看的运行 ----
   const [runs, setRuns] = useState<RunSummary[]>([]);
@@ -124,6 +161,7 @@ export function App(): React.JSX.Element {
   const viewWorkspace = view.workspace ?? chatWorkspace;
   const pendingPermissions = derived.pendingPermissions;
   const lifecycle = viewSummary?.lifecycle;
+  const contextWorkspace = viewRunId ? viewWorkspace : chatWorkspace;
 
   // ---- 运行位置（§9） ----
   /** 当前运行位置：查看中的对话所在设备；未开始的对话为选择的设备；画布只支持本机 */
@@ -503,7 +541,10 @@ export function App(): React.JSX.Element {
   ));
 
   return (
-    <div className={`app view-${mainView} ${leftCollapsed ? 'left-collapsed' : ''}`}>
+    <div
+      className={`app view-${mainView} ${leftCollapsed ? 'left-collapsed' : ''} ${overlay ? 'is-full-page' : ''}`}
+      style={{ '--rightbar-w': `${clamp(rightWidth, RIGHTBAR.min, RIGHTBAR.max)}px` } as React.CSSProperties}
+    >
       <header className="toolbar">
         <IconButton
           icon="sidebar"
@@ -511,7 +552,7 @@ export function App(): React.JSX.Element {
           onClick={() => setLeftCollapsed(!leftCollapsed)}
         />
         <Segmented<MainView>
-          value={mainView === 'library' ? null : mainView}
+          value={overlay ? null : workView}
           onChange={setMainView}
           options={[
             { value: 'chat', label: '对话', icon: 'chat' },
@@ -521,6 +562,8 @@ export function App(): React.JSX.Element {
         <div className="toolbar-title">
           {mainView === 'library' ? (
             <span className="toolbar-title-text">组件库</span>
+          ) : mainView === 'settings' ? (
+            <span className="toolbar-title-text">设置</span>
           ) : mainView === 'chat' ? (
             <>
               <span className="toolbar-title-text">{viewSummary?.title ?? '新对话'}</span>
@@ -538,25 +581,18 @@ export function App(): React.JSX.Element {
             </>
           )}
         </div>
+        {overlay && pendingPermissions.length > 0 && (
+          <Button size="sm" variant="soft" icon="shield" className="toolbar-perm-notice" onClick={closeOverlay}>
+            有 {pendingPermissions.length} 个权限请求待处理
+          </Button>
+        )}
         <div className="spacer" />
         <ThemeToggle />
       </header>
 
       {!leftCollapsed && (
         <aside className="sidebar">
-          <div className="sidebar-tabs">
-            <Segmented<LeftTab>
-              stretch
-              value={leftTab}
-              onChange={setLeftTab}
-              options={[
-                { value: 'history', label: '历史' },
-                { value: 'resources', label: '配置' },
-              ]}
-            />
-          </div>
-          <div className={`sidebar-scroll is-${leftTab}`}>
-          {leftTab === 'history' ? (
+          <div className="sidebar-scroll">
             <HistorySidebar
               runs={runs}
               activeId={viewRunId}
@@ -577,28 +613,17 @@ export function App(): React.JSX.Element {
               onRelocate={(ws) => void relocate(ws)}
               showTrash={false}
             />
-          ) : (
-            <>
-              <AgentPanel />
-              <DevicePanel onAdd={() => setAddOpen(true)} onConnect={(h) => setWizard({ host: h, select: false })} onManage={manageDevices} />
-              <RolePanel workspace={viewRunId ? viewWorkspace : chatWorkspace} lead={viewRunId && viewKind === 'chat' ? derived.lead : undefined} />
-              <ThemePanel />
-              <LifecyclePanel />
-              <UpdatePanel />
-              <Section title="设计系统">
-                <Button variant="soft" icon="workflow" className="library-entry" onClick={() => setMainView('library')}>
-                  打开组件库
-                </Button>
-              </Section>
-              <ContextPanel
-                runId={viewRunId && viewKind === 'chat' ? viewRunId : null}
-                workspace={viewRunId ? viewWorkspace : chatWorkspace}
-                global={!!viewRunId && viewKind === 'workflow'}
-              />
-            </>
-          )}
           </div>
           <footer className="sidebar-foot">
+            <button
+              type="button"
+              className={`sidebar-foot-btn ${mainView === 'settings' ? 'is-active' : ''}`}
+              title={mainView === 'settings' ? '关闭设置' : `打开设置（${window.hub.platform === 'darwin' ? '⌘,' : 'Ctrl+,'}）`}
+              onClick={() => (mainView === 'settings' ? closeOverlay() : openSettings())}
+            >
+              <Icon name="settings" size={13} />
+              <span>设置</span>
+            </button>
             <UpdateEntry />
             <span className="sidebar-foot-spacer" />
             <TrashEntry />
@@ -606,12 +631,27 @@ export function App(): React.JSX.Element {
         </aside>
       )}
 
-      {mainView === 'library' ? (
+      {overlay === 'library' && (
         <main className="library-main">
-          <Gallery onClose={() => setMainView('chat')} />
+          <Gallery onClose={closeOverlay} />
         </main>
-      ) : mainView === 'chat' ? (
-        <main className="chat-main">
+      )}
+      {overlay === 'settings' && (
+        <main className="settings-main">
+          <SettingsView
+            category={settingsCategory}
+            onCategory={setSettingsCategory}
+            onClose={closeOverlay}
+            onAddDevice={() => setAddOpen(true)}
+            onConnectDevice={(h) => setWizard({ host: h, select: false })}
+            onManageDevices={manageDevices}
+            onOpenLibrary={() => setOverlay('library')}
+          />
+        </main>
+      )}
+      {/* 工作视图在组件库 / 设置打开时保持挂载（只用样式隐藏），输入框草稿、附件、滚动位置都原样保留 */}
+      {workView === 'chat' ? (
+        <main className="chat-main work-main" data-view-hidden={overlay ? '' : undefined}>
           {error && (
             <Banner className="floating-banner" onClose={() => setError(null)}>
               {error}
@@ -641,7 +681,7 @@ export function App(): React.JSX.Element {
           )}
         </main>
       ) : (
-        <main className={`canvas ${selected ? 'has-inspector' : ''}`}>
+        <main className={`canvas work-main ${selected ? 'has-inspector' : ''}`} data-view-hidden={overlay ? '' : undefined}>
           <ReactFlow
             nodes={viewNodes}
             edges={edges}
@@ -757,24 +797,58 @@ export function App(): React.JSX.Element {
         </main>
       )}
 
-      <aside className="rightbar">
-        {error && mainView !== 'chat' && (
+      {/* 右栏同样保持挂载：设置页打开期间共享上下文的写入也会记下来 */}
+      <aside className="rightbar" data-view-hidden={overlay ? '' : undefined}>
+        <ResizeHandle
+          edge="left"
+          label="右栏宽度"
+          value={clamp(rightWidth, RIGHTBAR.min, RIGHTBAR.max)}
+          min={RIGHTBAR.min}
+          max={RIGHTBAR.max}
+          defaultValue={RIGHTBAR.default}
+          onChange={setRightWidth}
+        />
+        {error && workView !== 'chat' && (
           <Banner className="rightbar-banner" onClose={() => setError(null)}>
             {error}
           </Banner>
         )}
         <div className="panel-mode">
-          <TaskProgress
-            kind={viewKind}
-            nodes={chatNodes}
-            states={nodeStates}
-            results={derived.taskResults}
-            lead={viewRunId ? derived.lead : undefined}
-            hasRun={!!viewRunId}
-            onCancel={viewKind === 'chat' && runActive ? (id) => void cancelTask(id) : undefined}
-          />
-          {permissionCards}
-          {viewRunId && <RunLog events={viewEvents} titleOf={titleOf} />}
+          {/* 待处理的权限请求放在最顶部，保证首屏可见 */}
+          {permissionCards.length > 0 && <div className="rb-permissions">{permissionCards}</div>}
+          <Capped id="team" cap={200} capVar="--cap-team" className="rb-team">
+            <TeamPanel
+              workspace={contextWorkspace}
+              lead={viewRunId && viewKind === 'chat' ? derived.lead : undefined}
+              onDetails={() => openSettings('agents')}
+            />
+          </Capped>
+          <div className="rb-context" onPointerDownCapture={() => setContextSeen((n) => n + 1)}>
+            <Capped id="context" cap={260} capVar="--cap-context">
+              <ContextPanel
+                runId={viewRunId && viewKind === 'chat' ? viewRunId : null}
+                workspace={contextWorkspace}
+                global={!!viewRunId && viewKind === 'workflow'}
+                seen={contextSeen}
+              />
+            </Capped>
+          </div>
+          <Capped id="progress" cap={320} capVar="--cap-progress" className="rb-progress">
+            <TaskProgress
+              kind={viewKind}
+              nodes={chatNodes}
+              states={nodeStates}
+              results={derived.taskResults}
+              lead={viewRunId ? derived.lead : undefined}
+              hasRun={!!viewRunId}
+              onCancel={viewKind === 'chat' && runActive ? (id) => void cancelTask(id) : undefined}
+            />
+          </Capped>
+          {viewRunId && (
+            <Capped id="log" cap={280} capVar="--cap-log" align="end" className="rb-log">
+              <RunLog events={viewEvents} titleOf={titleOf} />
+            </Capped>
+          )}
         </div>
       </aside>
 

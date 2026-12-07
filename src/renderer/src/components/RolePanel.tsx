@@ -53,7 +53,7 @@ export function RolePanel({
   };
 
   return (
-    <Section title="分工">
+    <Section title="团队分工">
       <Segmented<RoleMode>
         stretch
         value={roles.mode}

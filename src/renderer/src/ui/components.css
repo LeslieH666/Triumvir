@@ -226,3 +226,34 @@ button.ui-chip:disabled { cursor: default; }
 .ui-dialog-title { flex: 1; font-weight: 600; }
 .ui-dialog-body { padding: 6px 16px 12px; overflow: auto; display: flex; flex-direction: column; gap: 10px; font-size: var(--text-sm); }
 .ui-dialog-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 10px 16px 14px; border-top: 1px solid var(--border); }
+
+/* ---------------- Capped：高度上限区块 ---------------- */
+.ui-capped { display: flex; flex-direction: column; min-width: 0; }
+.ui-capped-body { min-width: 0; }
+.ui-capped-inner { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.ui-capped:not(.is-expanded) > .ui-capped-body { max-height: var(--capped-max); overflow: hidden; }
+.ui-capped.is-clipped.is-align-start > .ui-capped-body {
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 44px), transparent);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 44px), transparent);
+}
+.ui-capped.is-clipped.is-align-end > .ui-capped-body {
+  -webkit-mask-image: linear-gradient(to top, #000 calc(100% - 44px), transparent);
+  mask-image: linear-gradient(to top, #000 calc(100% - 44px), transparent);
+}
+/* 按钮在 DOM 中位于内容之前（Tab 先到「展开」），视觉上用 order 放到底部 */
+.ui-capped-toggle {
+  order: 1; align-self: center; display: inline-flex; align-items: center; gap: 4px;
+  margin-top: 4px; height: 22px; padding: 0 10px; border-radius: var(--radius-full);
+  font-size: var(--text-xs); color: var(--text-2); background: var(--bg-sunken); border: 1px solid var(--border);
+  transition: background var(--dur) var(--ease), color var(--dur) var(--ease);
+}
+.ui-capped-toggle:hover { background: var(--bg-hover); color: var(--text); }
+.ui-capped-toggle .is-flipped { transform: rotate(180deg); }
+
+/* ---------------- ResizeHandle：竖向拖拽手柄 ---------------- */
+.ui-resize-handle { position: absolute; top: 0; bottom: 0; width: 7px; z-index: 4; cursor: col-resize; touch-action: none; outline: none; }
+.ui-resize-handle.is-left { left: -4px; }
+.ui-resize-handle.is-right { right: -4px; }
+.ui-resize-handle::after { content: ''; position: absolute; top: 0; bottom: 0; left: 3px; width: 1px; background: transparent; transition: background var(--dur) var(--ease); }
+.ui-resize-handle:hover::after, .ui-resize-handle:focus-visible::after, .is-resizing .ui-resize-handle::after { left: 2px; width: 3px; background: var(--accent); opacity: 0.55; }
+.is-resizing, .is-resizing * { cursor: col-resize !important; user-select: none !important; }

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { CONTEXT_BUDGET_TOKENS, PROJECT_CONTEXT_BUDGET_TOKENS, contextUsage, estimateTokens, formatTokens } from '@shared/context';
 import { Button, Pill, Section, Segmented } from '../ui';
 import { AGENT_LABELS, type AgentId, type ContextEntry, type ContextLayer } from '@shared/types';
@@ -9,28 +9,45 @@ const errText = (err: unknown): string =>
   String(err instanceof Error ? err.message : err).replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
 
 /**
+ * 记录「用户自己在面板里刚执行的一次写入」：执行前登记，收到对应层的第一条变更事件时抵消，
+ * 不显示新写入提示；操作失败或没有实际写入时撤销登记。只忽略这一次，不按时间窗口屏蔽成员的写入。
+ */
+export type OwnWrite = <T>(layer: ContextLayer, fn: () => Promise<T>, wrote?: (r: T) => boolean) => Promise<T>;
+
+type Fresh = Partial<Record<ContextLayer, boolean>>;
+
+/**
  * 共享上下文：对话层（本对话）与项目层（同一工作区的所有对话）。
  * 由 Agent 自动读写；你也可以编辑、删除、提升到项目层、查看并恢复历史版本。
+ *
+ * 新写入提示：两层都监听。当前层有新写入时标题旁显示小圆点，另一层有新写入时在它的切换项上标点；
+ * 切换到该层、或 seen 变化（在区块内点击 / 展开）时清除当前层。
  */
 export function ContextPanel({
   runId,
   workspace,
   global,
+  seen,
 }: {
   /** 当前对话；新对话时为 null */
   runId: string | null;
   workspace: string;
   /** 工作流运行：只显示全局上下文 */
   global?: boolean;
+  /** 每次变化表示用户看过了当前层（在区块内点击、展开），清除当前层的小圆点 */
+  seen?: number;
 }): React.JSX.Element {
   const [tab, setTab] = useState<Tab>('chat');
   const [projectScope, setProjectScope] = useState<string | null>(null);
   const [scopeError, setScopeError] = useState<string | null>(null);
+  const [fresh, setFresh] = useState<Fresh>({});
+  const own = useRef<Record<ContextLayer, number>>({ chat: 0, project: 0, global: 0 });
 
+  // 项目层的 scope 总是解析出来：停在对话层时也要监听项目层的写入
   useEffect(() => {
     setProjectScope(null);
     setScopeError(null);
-    if (global || tab !== 'project' || !workspace) return;
+    if (global || !workspace) return;
     let alive = true;
     window.hub
       .projectScope(workspace)
@@ -39,30 +56,80 @@ export function ContextPanel({
     return () => {
       alive = false;
     };
-  }, [workspace, tab, global]);
+  }, [workspace, global]);
 
   const layer: ContextLayer = global ? 'global' : tab;
   const scope = global ? 'global' : tab === 'chat' ? runId : projectScope;
 
+  // 换了对话 / 项目：旧的提示与登记都不再有意义
+  useEffect(() => {
+    setFresh({});
+    own.current = { chat: 0, project: 0, global: 0 };
+  }, [runId, workspace, global]);
+
+  useEffect(() => {
+    const layerOf = (s: string): ContextLayer | null =>
+      global ? (s === 'global' ? 'global' : null) : runId && s === runId ? 'chat' : projectScope && s === projectScope ? 'project' : null;
+    return window.hub.onContextChanged((e) => {
+      const l = layerOf(e.scope);
+      if (!l) return;
+      if (own.current[l] > 0) {
+        own.current[l]--;
+        return;
+      }
+      setFresh((f) => (f[l] ? f : { ...f, [l]: true }));
+    });
+  }, [runId, projectScope, global]);
+
+  const clear = (l: ContextLayer): void => setFresh((f) => (f[l] ? { ...f, [l]: false } : f));
+  const layerRef = useRef(layer);
+  layerRef.current = layer;
+  const firstSeen = useRef(true);
+  useEffect(() => {
+    if (firstSeen.current) return void (firstSeen.current = false);
+    clear(layerRef.current);
+  }, [seen]);
+
+  const ownWrite: OwnWrite = async (l, fn, wrote) => {
+    own.current[l]++;
+    let ok = false;
+    try {
+      const r = await fn();
+      ok = wrote ? wrote(r) : true;
+      return r;
+    } finally {
+      if (!ok) own.current[l] = Math.max(0, own.current[l] - 1);
+    }
+  };
+
+  const dot = (label: string): React.JSX.Element => <span className="context-fresh" role="status" aria-label={label} title={label} />;
+
   return (
-    <Section title="共享上下文" action={global ? <span className="context-scope">工作流（全局）</span> : undefined}>
+    <Section
+      title={
+        <span className="context-title">
+          共享上下文
+          {fresh[layer] && dot('共享上下文有更新')}
+        </span>
+      }
+      action={global ? <span className="context-scope">工作流（全局）</span> : undefined}>
       {!global && (
         <Segmented<Tab>
           stretch
           size="sm"
           value={tab}
-          onChange={setTab}
+          onChange={(t) => (setTab(t), clear(t))}
           options={[
-            { value: 'chat', label: '对话层', title: '只属于当前对话' },
-            { value: 'project', label: '项目层', title: '同一项目的所有对话共享' },
+            { value: 'chat', label: <>对话层{tab !== 'chat' && fresh.chat && dot('对话层有更新')}</>, title: '只属于当前对话' },
+            { value: 'project', label: <>项目层{tab !== 'project' && fresh.project && dot('项目层有更新')}</>, title: '同一项目的所有对话共享' },
           ]}
         />
       )}
       {scope ? (
-        <ContextScopeView key={scope} scope={scope} layer={layer} runId={runId} />
+        <ContextScopeView key={scope} scope={scope} layer={layer} runId={runId} own={ownWrite} />
       ) : (
         <div className="muted small context-empty">
-          {scopeError
+          {scopeError && tab === 'project'
             ? `打开项目层失败。请检查项目文件夹后重试（${scopeError}）`
             : tab === 'chat'
               ? '开始对话后，这里会显示成员记录的需求、约定和产出。'
@@ -75,7 +142,17 @@ export function ContextPanel({
   );
 }
 
-function ContextScopeView({ scope, layer, runId }: { scope: string; layer: ContextLayer; runId: string | null }): React.JSX.Element {
+function ContextScopeView({
+  scope,
+  layer,
+  runId,
+  own,
+}: {
+  scope: string;
+  layer: ContextLayer;
+  runId: string | null;
+  own: OwnWrite;
+}): React.JSX.Element {
   const [entries, setEntries] = useState<ContextEntry[]>([]);
   const [open, setOpen] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
@@ -84,7 +161,10 @@ function ContextScopeView({ scope, layer, runId }: { scope: string; layer: Conte
   useEffect(() => {
     let alive = true;
     void window.hub.contextList(scope).then((l) => alive && setEntries(l));
-    const off = window.hub.onContextChanged((e) => e.scope === scope && setEntries(e.list));
+    const off = window.hub.onContextChanged((e) => {
+      if (e.scope !== scope) return;
+      setEntries(e.list);
+    });
     return () => {
       alive = false;
       off();
@@ -132,7 +212,7 @@ function ContextScopeView({ scope, layer, runId }: { scope: string; layer: Conte
           existing={entries}
           onCancel={() => setAdding(false)}
           onSave={async (key, value) => {
-            const r = await window.hub.contextSet(scope, key, value);
+            const r = await own(layer, () => window.hub.contextSet(scope, key, value), (x) => x.ok);
             if (!r.ok) throw new Error('名称已被使用，请换个名称');
             setAdding(false);
             reload();
@@ -152,6 +232,7 @@ function ContextScopeView({ scope, layer, runId }: { scope: string; layer: Conte
             scope={scope}
             layer={layer}
             runId={runId}
+            own={own}
             open={open === e.key}
             onToggle={() => setOpen(open === e.key ? null : e.key)}
             onMessage={setMessage}
@@ -206,6 +287,7 @@ function ContextEntryRow({
   scope,
   layer,
   runId,
+  own,
   open,
   onToggle,
   onMessage,
@@ -215,6 +297,7 @@ function ContextEntryRow({
   scope: string;
   layer: ContextLayer;
   runId: string | null;
+  own: OwnWrite;
   open: boolean;
   onToggle(): void;
   onMessage(m: { tone: 'ok' | 'danger'; text: string }): void;
@@ -239,7 +322,7 @@ function ContextEntryRow({
 
   const write = (expected: number): Promise<void> =>
     act(async () => {
-      const r = await window.hub.contextSet(scope, e.key, draft, expected);
+      const r = await own(layer, () => window.hub.contextSet(scope, e.key, draft, expected), (x) => x.ok);
       if (r.ok) {
         setConflict(null);
         setMode('view');
@@ -283,7 +366,7 @@ function ContextEntryRow({
                 title="复制到项目层，供同一项目的其他对话使用"
                 onClick={() =>
                   void act(async () => {
-                    await window.hub.contextPromote(runId, e.key);
+                    await own('project', () => window.hub.contextPromote(runId, e.key));
                     onMessage({ tone: 'ok', text: `已将「${e.key}」提升到项目层` });
                   })
                 }
@@ -308,7 +391,7 @@ function ContextEntryRow({
                   disabled={busy}
                   onClick={() =>
                     void act(async () => {
-                      await window.hub.contextDelete(scope, e.key);
+                      await own(layer, () => window.hub.contextDelete(scope, e.key));
                       onChanged();
                     })
                   }
@@ -362,7 +445,7 @@ function ContextEntryRow({
                   disabled={busy}
                   onClick={() =>
                     void act(async () => {
-                      await window.hub.contextRestore(scope, e.key, h.version);
+                      await own(layer, () => window.hub.contextRestore(scope, e.key, h.version));
                       setMode('view');
                       onMessage({ tone: 'ok', text: `已恢复「${e.key}」的第 ${h.version} 版` });
                       onChanged();

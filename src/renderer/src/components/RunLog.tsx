@@ -1,13 +1,11 @@
-import { useEffect, useRef } from 'react';
 import type { AgentEvent, RunEvent } from '@shared/types';
 import { Section } from '../ui';
 
-/** 面板模式下的紧凑日志视图 */
+/**
+ * 右栏的紧凑日志视图。高度由外层的 Capped（align="end"）限制：折叠时停在最新一行，
+ * 不再 scrollIntoView，避免新日志把整个右栏滚走。
+ */
 export function RunLog({ events, titleOf }: { events: RunEvent[]; titleOf(id: string): string }): React.JSX.Element {
-  const end = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    void end.current?.scrollIntoView({ block: 'end' });
-  }, [events.length]);
   const lines = events.flatMap((ev) => {
     if (ev.type === 'node-event') {
       if (ev.event.kind === 'session') return [];
@@ -28,7 +26,6 @@ export function RunLog({ events, titleOf }: { events: RunEvent[]; titleOf(id: st
             {l.node && <span className="log-node">[{titleOf(l.node)}]</span>} {l.text}
           </div>
         ))}
-        <div ref={end} />
       </div>
     </Section>
   );

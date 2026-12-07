@@ -46,6 +46,7 @@ import {
   type Tone,
 } from './components';
 import { Icon, type IconName } from './Icon';
+import { Capped } from './Capped';
 
 const SURFACES = ['--bg-app', '--bg-side', '--bg-sunken', '--bg-card', '--bg-elev'];
 const TEXT = ['--text', '--text-2', '--text-3'];
@@ -139,7 +140,7 @@ const ICONS: IconName[] = [
   'branch', 'chevronLeft', 'chevronRight', 'archive', 'more',
   'paperclip', 'image', 'rotate', 'arrowRight',
   'chat', 'workflow', 'sidebar', 'folder', 'monitor', 'plus', 'play', 'stop', 'save', 'check', 'x', 'chevron',
-  'pencil', 'trash', 'search', 'shield', 'user', 'wrench', 'alert', 'compose', 'arrowUp', 'hand', 'sun', 'moon', 'auto',
+  'pencil', 'trash', 'search', 'shield', 'user', 'wrench', 'alert', 'compose', 'arrowUp', 'hand', 'sun', 'moon', 'auto', 'settings', 'info',
 ];
 
 export function Gallery({ onClose }: { onClose(): void }): React.JSX.Element {
@@ -655,6 +656,38 @@ function Board({ theme }: { theme: 'light' | 'dark' }): React.JSX.Element {
             <MenuSeparator />
             <MenuItem icon="plus">打开文件夹…</MenuItem>
           </Menu>
+        </div>
+      </Group>
+
+      <Group title="高度上限区块（右栏）">
+        <div className="gallery-capped">
+          <Capped id={`gallery-short-${theme}`} cap={120}>
+            <Section title="未超过上限">
+              <div className="muted small">内容不高时与普通容器相同，不显示按钮。</div>
+            </Section>
+          </Capped>
+          <Capped id={`gallery-long-${theme}`} cap={120}>
+            <Section title="超过上限">
+              {['登录页文案与界面', '登录接口与会话', '审查登录流程', '补充单元测试', '更新 README'].map((t, i) => (
+                <div key={t} className="progress-row">
+                  <AgentAvatar agent={AGENTS[i % 3]} size="sm" />
+                  <span className="progress-title">{t}</span>
+                  <Pill tone={i === 0 ? 'accent' : i < 3 ? 'ok' : 'neutral'}>{i === 0 ? '进行中' : i < 3 ? '已完成' : '等待中'}</Pill>
+                </div>
+              ))}
+            </Section>
+          </Capped>
+          <Capped id={`gallery-log-${theme}`} cap={90} align="end">
+            <Section title="日志（折叠时停在末尾）">
+              <div className="runlog-body">
+                {['› Read src/App.tsx', '› Edit styles.css', '› Bash npm test', '✓ 测试通过', '› Write README.md', '✔ 节点完成'].map((l) => (
+                  <div key={l} className="log log-tool">
+                    {l}
+                  </div>
+                ))}
+              </div>
+            </Section>
+          </Capped>
         </div>
       </Group>
 

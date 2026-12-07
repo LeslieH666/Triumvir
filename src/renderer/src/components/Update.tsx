@@ -43,7 +43,7 @@ export function updateButtonLook(s: UpdateStatus | null): ButtonLook {
     case 'unsupported':
       return { label: ver, tone: 'quiet', title: '开发模式不支持更新' };
     default:
-      return { label: ver, tone: 'quiet', title: `当前版本 ${ver}，点击检查更新` };
+      return { label: ver, tone: 'quiet', title: '查看应用更新' };
   }
 }
 
