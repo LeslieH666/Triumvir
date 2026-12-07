@@ -1,0 +1,160 @@
+/* ============ 设计视图（复用 tokens.css 的语义令牌；预览本身的样式封在 iframe 内） ============ */
+.design-main { grid-row: 2; grid-column: 2 / -1; min-width: 0; min-height: 0; overflow: hidden; background: var(--bg-app); }
+.app.left-collapsed .design-main { grid-column: 1 / -1; }
+/* 设计视图不显示右栏：整行留给画布与卡片设置 */
+.app.view-design { grid-template-columns: var(--left-w) minmax(0, 1fr); }
+.app.view-design.left-collapsed { grid-template-columns: minmax(0, 1fr); }
+
+.dz-view { display: flex; height: 100%; min-height: 0; }
+.dz-spacer { flex: 1; }
+.dz-side {
+  width: 264px; flex: none; display: flex; flex-direction: column; min-height: 0;
+  border-right: 1px solid var(--border); background: var(--bg-side);
+}
+.dz-side-scroll { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: var(--space-4); padding: var(--space-3); }
+.dz-project {
+  display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-radius: var(--radius-sm);
+  cursor: pointer; font-size: var(--text-md);
+}
+.dz-project:hover { background: var(--bg-hover); }
+.dz-project.is-active { background: var(--bg-active); font-weight: 600; }
+.dz-project-name { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dz-project-del { opacity: 0; }
+.dz-project:hover .dz-project-del, .dz-project:focus-within .dz-project-del { opacity: 1; }
+
+.dz-brief { display: flex; flex-direction: column; gap: var(--space-3); }
+.dz-brief-actions { display: flex; justify-content: flex-end; gap: var(--space-2); }
+.dz-brief-page { display: flex; gap: 4px; align-items: center; margin-bottom: 4px; }
+.dz-brief-page input { width: 84px; flex: none; }
+.dz-brief-page .dz-brief-purpose { flex: 1; width: auto; min-width: 0; }
+
+.dz-work { position: relative; flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.dz-topbar {
+  display: flex; align-items: center; gap: var(--space-2); height: 44px; padding: 0 var(--space-3);
+  border-bottom: 1px solid var(--border); background: var(--bg-app); flex: none;
+}
+.dz-redo svg { transform: scaleX(-1); }
+.dz-banner { position: absolute; top: 52px; left: 50%; transform: translateX(-50%); z-index: 6; max-width: min(640px, 90%); }
+.dz-flow { position: relative; flex: 1; min-height: 0; background: var(--canvas-bg); }
+.dz-flow .react-flow__node { padding: 0; border: 0; background: transparent; box-shadow: none; }
+.dz-edge .react-flow__edge-path { stroke: var(--edge); stroke-width: 1.5; }
+.dz-flow .react-flow__edge-text { font-size: 11px; fill: var(--text-2); }
+.dz-flow .react-flow__edge-textbg { fill: var(--bg-card); }
+.dz-empty, .dz-welcome {
+  position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: var(--space-2); pointer-events: none; text-align: center; padding: 0 var(--space-5); color: var(--text-2);
+}
+.dz-welcome { pointer-events: auto; }
+.dz-welcome p { max-width: 420px; margin: 0 0 var(--space-2); }
+.dz-empty-title { font-size: var(--text-xl); font-weight: 600; color: var(--text); }
+
+/* 卡片 */
+.dz-card {
+  background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-sm); overflow: hidden;
+}
+.dz-card.is-selected { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-ring); }
+.dz-card-head {
+  display: flex; align-items: center; gap: 6px; height: 36px; padding: 0 10px;
+  border-bottom: 1px solid var(--border); cursor: grab; font-size: var(--text-sm); color: var(--text-2);
+}
+.dz-card-head:active { cursor: grabbing; }
+.dz-card-title { font-weight: 600; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.dz-route { font-size: var(--text-xs); color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dz-note-count { display: inline-flex; align-items: center; gap: 2px; color: var(--warn); font-size: var(--text-xs); }
+.dz-page-select { width: auto; padding: 1px 4px; font-size: var(--text-xs); height: 22px; }
+.dz-pin { border: 0; background: none; color: var(--text-3); cursor: pointer; font-size: 14px; padding: 0 2px; }
+.dz-pin.is-on { color: var(--warn); }
+.dz-card-body { position: relative; cursor: default; }
+.dz-preview { position: relative; overflow: hidden; background: var(--bg-sunken); }
+.dz-preview iframe { border: 0; transform-origin: 0 0; display: block; background: transparent; }
+.dz-thumb { display: block; object-fit: cover; }
+.dz-placeholder { display: flex; flex-direction: column; justify-content: center; align-items: center; gap: 12px; }
+.dz-placeholder-name { font-size: 28px; font-weight: 700; }
+.dz-swatches { display: flex; gap: 6px; }
+.dz-swatches i { width: 28px; height: 28px; border-radius: 6px; box-shadow: 0 0 0 1px rgba(127, 127, 127, 0.25); }
+.dz-missing { padding: var(--space-4); color: var(--text-3); font-size: var(--text-sm); }
+.dz-ref-body { background: var(--bg-sunken); min-height: 120px; display: flex; align-items: center; justify-content: center; }
+.dz-ref-body img { display: block; width: 100%; height: auto; }
+
+.dz-group {
+  width: 100%; height: 100%; border: 1.5px dashed var(--border-strong); border-radius: var(--radius-xl);
+  background: color-mix(in srgb, var(--accent) 3%, transparent);
+}
+.dz-group.is-selected { border-color: var(--accent); }
+.dz-group-head { border-bottom: 0; background: transparent; }
+.dz-group-input { height: 24px; padding: 2px 6px; width: 200px; }
+
+/* 批注浮层 */
+.dz-pick-outline { position: absolute; border: 2px solid var(--accent); border-radius: 4px; pointer-events: none; }
+.dz-annot {
+  position: absolute; z-index: 3; display: flex; flex-direction: column; gap: 6px; padding: 8px;
+  background: var(--bg-elev); border: 1px solid var(--border-strong); border-radius: var(--radius-md); box-shadow: var(--shadow-lg);
+  font-size: var(--text-sm);
+}
+.dz-annot-head { display: flex; align-items: center; gap: 4px; }
+.dz-annot-title { flex: 1; min-width: 0; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dz-annot-item { display: flex; align-items: flex-start; gap: 4px; padding: 4px 6px; border-radius: var(--radius-sm); background: var(--bg-sunken); }
+.dz-annot-item span { flex: 1; }
+.dz-annot-item.is-resolved span { text-decoration: line-through; color: var(--text-3); }
+.dz-annot-input { font-size: var(--text-sm); }
+.dz-annot-actions { display: flex; align-items: center; gap: 6px; }
+.dz-zero { display: inline-flex; flex: none; }
+
+/* 生成操作坞 */
+.dz-gen-wrap { position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%); width: min(820px, calc(100% - 140px)); z-index: 5; }
+.dz-gen { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; }
+.dz-gen-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.dz-gen-agents { display: flex; gap: 4px; }
+.dz-agent {
+  display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 10px 0 6px; border-radius: var(--radius-full);
+  border: 1px solid var(--border); background: transparent; color: var(--text-2); font: inherit; font-size: var(--text-sm); cursor: pointer;
+}
+.dz-agent.is-on { border-color: var(--accent); background: var(--accent-soft); color: var(--text); }
+.dz-agent.is-unavailable { opacity: 0.55; }
+.dz-variants { display: inline-flex; align-items: center; gap: 6px; font-size: var(--text-sm); color: var(--text-2); }
+.dz-variants select, .dz-expand-page { width: auto; height: 28px; padding: 0 6px; }
+.dz-gen-foot { flex-wrap: nowrap; }
+.dz-gen-info { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.dz-gen-route { display: inline-flex; align-items: center; gap: 6px; }
+.dz-gen-target { color: var(--text); font-weight: 600; }
+.dz-gen-error { color: var(--danger); }
+.dz-gen-running { display: inline-flex; align-items: center; gap: 4px; color: var(--accent-text); white-space: nowrap; }
+
+/* 右侧卡片设置 */
+.dz-panel {
+  width: 300px; flex: none; display: flex; flex-direction: column; gap: var(--space-3); padding: var(--space-3);
+  border-left: 1px solid var(--border); background: var(--bg-side); overflow: auto;
+}
+.dz-panel-head { display: flex; align-items: center; gap: 6px; }
+.dz-panel-title { flex: 1; min-width: 0; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dz-panel-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.dz-rationale { margin: 0; line-height: 1.55; }
+.dz-panel-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.dz-panel-foot { display: flex; align-items: center; margin-top: auto; padding-top: var(--space-2); border-top: 1px solid var(--border); }
+.dz-inspector { display: flex; flex-direction: column; gap: var(--space-3); }
+.dz-inspector-note { display: flex; align-items: center; justify-content: space-between; }
+.dz-colors { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.dz-color { display: flex; flex-direction: column; align-items: center; gap: 2px; font-size: var(--text-xs); color: var(--text-2); cursor: pointer; }
+.dz-color input { width: 100%; height: 26px; padding: 2px; border-radius: var(--radius-sm); cursor: pointer; }
+.dz-slider, .dz-row { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; font-size: var(--text-sm); }
+.dz-slider input { flex: 1; min-width: 0; padding: 0; border: 0; box-shadow: none; accent-color: var(--accent); }
+.dz-slider-label { width: 56px; flex: none; color: var(--text-2); }
+.dz-slider-value { width: 36px; text-align: right; font-family: var(--font-mono); font-size: var(--text-xs); color: var(--text-2); }
+.dz-row .ui-segmented { flex: 1; }
+.dz-note { padding: 6px 8px; border-radius: var(--radius-sm); background: var(--bg-card); border: 1px solid var(--border); margin-bottom: 6px; font-size: var(--text-sm); }
+.dz-note.is-resolved .dz-note-text { text-decoration: line-through; color: var(--text-3); }
+.dz-note-target { border: 0; background: none; padding: 0; color: var(--accent-text); font: inherit; font-size: var(--text-xs); cursor: pointer; }
+.dz-note-actions { display: flex; align-items: center; justify-content: flex-end; }
+
+/* 混搭 */
+.dz-mix-intro { margin: 0 0 var(--space-3); line-height: 1.6; }
+.dz-mix-rows { display: flex; flex-direction: column; gap: var(--space-2); }
+.dz-mix-row { display: flex; align-items: center; gap: var(--space-3); }
+.dz-mix-label { width: 150px; flex: none; display: flex; flex-direction: column; font-weight: 600; font-size: var(--text-md); }
+.dz-mix-label .small { font-weight: 400; }
+.dz-mix-row select { flex: 1; min-width: 0; }
+
+/* Windows：系统字体较宽，侧栏稍宽一些 */
+[data-platform='win32'] .dz-side { width: 272px; }
+@media (max-width: 1280px) { .dz-side { width: 232px; } }

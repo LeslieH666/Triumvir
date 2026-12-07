@@ -31,6 +31,7 @@ import { clearModelsCache, listModels, resolveModel } from './agents/models';
 import { adapters } from './agents/registry';
 import { CheckpointStore } from './checkpoints';
 import { ContextHub, isProjectScope } from './context/store';
+import { registerDesignIpc } from './design/ipc';
 import { loadOrCreateMcpToken, startMcpServer } from './mcp/server';
 import { QuotaService } from './quota';
 import {
@@ -283,6 +284,7 @@ async function bootstrap(): Promise<void> {
 
   const quota = new QuotaService(() => settings.choice('antigravity')?.model);
   const availability = new AvailabilityService(quota);
+  app.once('will-quit', registerDesignIpc(dataDir(), join(import.meta.dirname, '..', 'renderer'), () => availability.get()));
   let quotaRefresh: ReturnType<typeof setTimeout> | undefined;
   quota.on('change', (value) => broadcast('quota:changed', value));
   availability.on('change', (value) => broadcast('availability:changed', value));

@@ -37,6 +37,7 @@ import { TrashEntry } from './components/Trash';
 import { branchFamily, descendants, sameFamily } from './run/branches';
 import { DevicePicker } from './components/DevicePicker';
 import { ConnectWizard } from './components/ConnectWizard';
+import { DesignView } from './design/DesignView';
 import { AddDeviceDialog } from './components/Devices';
 import { DeviceManager } from './components/DeviceManager';
 import { RemoteBrowser } from './components/RemoteBrowser';
@@ -46,10 +47,10 @@ import { LOCAL_HOST, hostOf, isRemote, parseWorkspace } from './workspaceUri';
 
 type RFNode = Node<FlowNodeData>;
 /** 工作视图（持久化，重启后恢复）与整页视图（组件库 / 设置，不持久化，叠在工作视图之上） */
-type WorkView = 'chat' | 'canvas';
+type WorkView = 'chat' | 'canvas' | 'design';
 type Overlay = 'library' | 'settings';
 type MainView = WorkView | Overlay;
-export const isWorkView = (v: string): v is WorkView => v === 'chat' || v === 'canvas';
+export const isWorkView = (v: string): v is WorkView => v === 'chat' || v === 'canvas' || v === 'design';
 /** 右栏宽度（px）：拖动左边缘调整，双击恢复默认 */
 const RIGHTBAR = { min: 280, max: 560, default: 300 };
 const nodeTypes = { agent: FlowNode, human: FlowNode };
@@ -79,11 +80,28 @@ export function App(): React.JSX.Element {
 
   // ---- 布局 ----
   const [leftCollapsed, setLeftCollapsed] = usePersisted<boolean>('leftCollapsed', false);
+  /** 设计视图左侧的设计项目栏（与对话历史栏分开记忆） */
+  const [designSideCollapsed, setDesignSideCollapsed] = usePersisted<boolean>('designSideCollapsed', false);
   // 主区域：对话（与 Claude 交流）、画布（编排工作流），或整页的组件库 / 设置。
   // 只持久化工作视图；旧版本存下的 'settings' / 'library' 会回退为对话
   const [workView, setWorkView] = usePersisted<WorkView>('mainView', 'chat', isWorkView);
   const [overlay, setOverlay] = useState<Overlay | null>(null);
   const mainView: MainView = overlay ?? workView;
+  /** 对话 / 画布中最近使用的一个：切到「设计」时它保持挂载（只隐藏），切回来状态原样保留 */
+  const [flowView, setFlowView] = useState<'chat' | 'canvas'>(workView === 'canvas' ? 'canvas' : 'chat');
+  useEffect(() => {
+    if (workView !== 'design') setFlowView(workView);
+  }, [workView]);
+  const baseView = workView === 'design' ? flowView : workView;
+  /** 设计视图首次打开后保持挂载 */
+  const [designMounted, setDesignMounted] = useState(workView === 'design');
+  useEffect(() => {
+    if (workView === 'design') setDesignMounted(true);
+  }, [workView]);
+  const flowHidden = !!overlay || workView === 'design';
+  /** 设计是独立功能：进入设计视图（含从设计打开的设置页）时不显示对话历史栏，左侧由设计项目栏占据 */
+  const inDesign = workView === 'design';
+  const leftHidden = leftCollapsed || inDesign;
   const setMainView = useCallback(
     (v: MainView) => {
       if (isWorkView(v)) {
@@ -540,23 +558,53 @@ export function App(): React.JSX.Element {
     </ActionCard>
   ));
 
+  /** 侧栏底部：设置 · 更新 · 回收站（对话历史栏与设计项目栏共用） */
+  const sidebarFoot = (
+    <footer className="sidebar-foot">
+      <button
+        type="button"
+        className={`sidebar-foot-btn ${mainView === 'settings' ? 'is-active' : ''}`}
+        title={mainView === 'settings' ? '关闭设置' : `打开设置（${window.hub.platform === 'darwin' ? '⌘,' : 'Ctrl+,'}）`}
+        onClick={() => (mainView === 'settings' ? closeOverlay() : openSettings())}
+      >
+        <Icon name="settings" size={13} />
+        <span>设置</span>
+      </button>
+      <UpdateEntry />
+      <span className="sidebar-foot-spacer" />
+      <TrashEntry />
+    </footer>
+  );
+
   return (
     <div
-      className={`app view-${mainView} ${leftCollapsed ? 'left-collapsed' : ''} ${overlay ? 'is-full-page' : ''}`}
+      className={`app view-${mainView} ${leftHidden ? 'left-collapsed' : ''} ${overlay ? 'is-full-page' : ''}`}
       style={{ '--rightbar-w': `${clamp(rightWidth, RIGHTBAR.min, RIGHTBAR.max)}px` } as React.CSSProperties}
     >
       <header className="toolbar">
-        <IconButton
-          icon="sidebar"
-          label={leftCollapsed ? '展开侧边栏' : '收起侧边栏'}
-          onClick={() => setLeftCollapsed(!leftCollapsed)}
-        />
+        {inDesign ? (
+          // 设计视图里，这个按钮改为折叠设计项目栏；从设计打开设置页时没有可折叠的侧栏，不显示
+          !overlay && (
+            <IconButton
+              icon="sidebar"
+              label={designSideCollapsed ? '展开设计项目栏' : '收起设计项目栏'}
+              onClick={() => setDesignSideCollapsed(!designSideCollapsed)}
+            />
+          )
+        ) : (
+          <IconButton
+            icon="sidebar"
+            label={leftCollapsed ? '展开侧边栏' : '收起侧边栏'}
+            onClick={() => setLeftCollapsed(!leftCollapsed)}
+          />
+        )}
         <Segmented<MainView>
           value={overlay ? null : workView}
           onChange={setMainView}
           options={[
             { value: 'chat', label: '对话', icon: 'chat' },
             { value: 'canvas', label: '画布', icon: 'workflow' },
+            { value: 'design', label: '设计', icon: 'image' },
           ]}
         />
         <div className="toolbar-title">
@@ -564,6 +612,8 @@ export function App(): React.JSX.Element {
             <span className="toolbar-title-text">组件库</span>
           ) : mainView === 'settings' ? (
             <span className="toolbar-title-text">设置</span>
+          ) : mainView === 'design' ? (
+            <span className="toolbar-title-text">设计</span>
           ) : mainView === 'chat' ? (
             <>
               <span className="toolbar-title-text">{viewSummary?.title ?? '新对话'}</span>
@@ -581,8 +631,8 @@ export function App(): React.JSX.Element {
             </>
           )}
         </div>
-        {overlay && pendingPermissions.length > 0 && (
-          <Button size="sm" variant="soft" icon="shield" className="toolbar-perm-notice" onClick={closeOverlay}>
+        {flowHidden && pendingPermissions.length > 0 && (
+          <Button size="sm" variant="soft" icon="shield" className="toolbar-perm-notice" onClick={() => (overlay ? closeOverlay() : setMainView(flowView))}>
             有 {pendingPermissions.length} 个权限请求待处理
           </Button>
         )}
@@ -590,7 +640,7 @@ export function App(): React.JSX.Element {
         <ThemeToggle />
       </header>
 
-      {!leftCollapsed && (
+      {!leftHidden && (
         <aside className="sidebar">
           <div className="sidebar-scroll">
             <HistorySidebar
@@ -614,20 +664,7 @@ export function App(): React.JSX.Element {
               showTrash={false}
             />
           </div>
-          <footer className="sidebar-foot">
-            <button
-              type="button"
-              className={`sidebar-foot-btn ${mainView === 'settings' ? 'is-active' : ''}`}
-              title={mainView === 'settings' ? '关闭设置' : `打开设置（${window.hub.platform === 'darwin' ? '⌘,' : 'Ctrl+,'}）`}
-              onClick={() => (mainView === 'settings' ? closeOverlay() : openSettings())}
-            >
-              <Icon name="settings" size={13} />
-              <span>设置</span>
-            </button>
-            <UpdateEntry />
-            <span className="sidebar-foot-spacer" />
-            <TrashEntry />
-          </footer>
+          {sidebarFoot}
         </aside>
       )}
 
@@ -650,8 +687,13 @@ export function App(): React.JSX.Element {
         </main>
       )}
       {/* 工作视图在组件库 / 设置打开时保持挂载（只用样式隐藏），输入框草稿、附件、滚动位置都原样保留 */}
-      {workView === 'chat' ? (
-        <main className="chat-main work-main" data-view-hidden={overlay ? '' : undefined}>
+      {designMounted && (
+        <main className="design-main work-main" data-view-hidden={overlay || workView !== 'design' ? '' : undefined}>
+          <DesignView active={workView === 'design' && !overlay} sideCollapsed={designSideCollapsed} footer={inDesign ? sidebarFoot : undefined} />
+        </main>
+      )}
+      {baseView === 'chat' ? (
+        <main className="chat-main work-main" data-view-hidden={flowHidden ? '' : undefined}>
           {error && (
             <Banner className="floating-banner" onClose={() => setError(null)}>
               {error}
@@ -681,7 +723,7 @@ export function App(): React.JSX.Element {
           )}
         </main>
       ) : (
-        <main className={`canvas work-main ${selected ? 'has-inspector' : ''}`} data-view-hidden={overlay ? '' : undefined}>
+        <main className={`canvas work-main ${selected ? 'has-inspector' : ''}`} data-view-hidden={flowHidden ? '' : undefined}>
           <ReactFlow
             nodes={viewNodes}
             edges={edges}
@@ -798,7 +840,7 @@ export function App(): React.JSX.Element {
       )}
 
       {/* 右栏同样保持挂载：设置页打开期间共享上下文的写入也会记下来 */}
-      <aside className="rightbar" data-view-hidden={overlay ? '' : undefined}>
+      <aside className="rightbar" data-view-hidden={flowHidden ? '' : undefined}>
         <ResizeHandle
           edge="left"
           label="右栏宽度"

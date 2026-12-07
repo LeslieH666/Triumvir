@@ -1,0 +1,222 @@
+import { randomUUID } from 'node:crypto';
+import { constants, existsSync } from 'node:fs';
+import { copyFile, mkdir, readFile, readdir, rename, rm, stat } from 'node:fs/promises';
+import { extname, isAbsolute, join } from 'node:path';
+import { applyPatch } from '@shared/design/patch';
+import { DESIGN_PROJECT_SCHEMA_VERSION, type AssetRef, type DesignProject, type DesignProjectSummary, type Patch } from '@shared/design/types';
+import { writeJsonAtomic } from '../util/fsAtomic';
+import { DesignFailure } from './errors';
+import { patchSchema, projectSchema } from './schema';
+
+const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+const MAX_ASSET_BYTES = 20 * 1024 * 1024;
+const IMAGE_TYPES: Record<string, string> = {
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp',
+  '.gif': 'image/gif', '.avif': 'image/avif', '.bmp': 'image/bmp', '.svg': 'image/svg+xml',
+};
+type Migration = (document: Record<string, unknown>) => Record<string, unknown>;
+const migrations: ReadonlyMap<number, Migration> = new Map();
+
+function assetFilename(asset: AssetRef): string | undefined {
+  const extension = extname(asset.file).toLowerCase();
+  const filename = `${asset.id}${extension}`;
+  const validMime = IMAGE_TYPES[extension] === asset.mime || (extension === '.svg' && asset.mime === 'image/svg');
+  if (UUID.test(asset.id) && validMime &&
+      asset.file.replaceAll('\\', '/') === ['assets', filename].join('/')) return filename;
+}
+
+function parseProject(document: unknown, code: string): DesignProject {
+  const parsed = projectSchema.safeParse(document);
+  if (!parsed.success) {
+    const field = parsed.error.issues[0]?.path.join('.') || '根节点';
+    throw new DesignFailure(code, `设计项目数据无效（${field}）`);
+  }
+  return parsed.data;
+}
+
+export function migrateProject(document: unknown, steps: ReadonlyMap<number, Migration> = migrations): DesignProject {
+  if (!document || typeof document !== 'object' || Array.isArray(document)) {
+    throw new DesignFailure('INVALID_PROJECT', '设计项目文件格式无效');
+  }
+  let current = document as Record<string, unknown>;
+  while (current.schemaVersion !== DESIGN_PROJECT_SCHEMA_VERSION) {
+    const version = current.schemaVersion;
+    const step = typeof version === 'number' && Number.isInteger(version) && version >= 0 &&
+      version < DESIGN_PROJECT_SCHEMA_VERSION ? steps.get(version) : undefined;
+    if (!step) throw new DesignFailure('UNSUPPORTED_SCHEMA', '当前版本的 Triumvir 无法读取该设计项目');
+    current = step(current);
+    if (current.schemaVersion !== (version as number) + 1) {
+      throw new DesignFailure('INVALID_PROJECT', '设计项目迁移未生成预期版本');
+    }
+  }
+  return parseProject(current, 'INVALID_PROJECT');
+}
+
+export function assertRev(project: DesignProject, baseRev: number): void {
+  if (project.rev !== baseRev) throw new DesignFailure('CONFLICT', '项目已在别处更新，请重新打开后再合并修改', true);
+}
+
+export class DesignStore {
+  private readonly root: string;
+  private readonly writes = new Map<string, Promise<unknown>>();
+
+  constructor(userData: string) {
+    this.root = join(userData, 'design');
+  }
+
+  private directory(id: string): string {
+    if (typeof id !== 'string' || !UUID.test(id)) throw new DesignFailure('NOT_FOUND', '找不到该设计项目');
+    return join(this.root, id);
+  }
+
+  private serial<T>(id: string, run: () => Promise<T>): Promise<T> {
+    const task = (this.writes.get(id) ?? Promise.resolve()).then(run, run);
+    this.writes.set(id, task);
+    const clear = (): void => {
+      if (this.writes.get(id) === task) this.writes.delete(id);
+    };
+    void task.then(clear, clear);
+    return task;
+  }
+
+  private persist(dir: string, project: DesignProject): void {
+    writeJsonAtomic(join(dir, 'project.json'), project);
+  }
+
+  async list(): Promise<DesignProjectSummary[]> {
+    const children = await readdir(this.root, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return [];
+      throw error;
+    });
+    const projects = await Promise.all(children.filter((child) => child.isDirectory() && UUID.test(child.name))
+      .map((child) => this.open(child.name).catch((error: unknown) => {
+        if (error instanceof DesignFailure) return undefined;
+        throw error;
+      })));
+    return projects.flatMap((project) => project
+      ? [{ id: project.id, name: project.name, updatedAt: project.updatedAt, cardCount: project.cards.length }]
+      : []).sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  async create(name: string): Promise<DesignProject> {
+    if (typeof name !== 'string' || !name.trim()) throw new DesignFailure('INVALID_INPUT', '请输入设计项目名称');
+    const id = randomUUID();
+    const dir = this.directory(id);
+    const now = Date.now();
+    const project: DesignProject = {
+      schemaVersion: DESIGN_PROJECT_SCHEMA_VERSION, id, name: name.trim(), rev: 0, createdAt: now,
+      updatedAt: now, cards: [], edges: [], assets: [], settings: { crossReview: false },
+    };
+    await mkdir(this.root, { recursive: true });
+    await mkdir(dir);
+    try {
+      await mkdir(join(dir, 'assets'));
+      this.persist(dir, project);
+      return project;
+    } catch (error) {
+      await rm(dir, { recursive: true, force: true }).catch(() => {});
+      throw error;
+    }
+  }
+
+  async open(id: string): Promise<DesignProject> {
+    const raw = await readFile(join(this.directory(id), 'project.json'), 'utf8')
+      .catch((error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT') throw new DesignFailure('NOT_FOUND', '找不到该设计项目');
+        throw error;
+      });
+    let document: unknown;
+    try {
+      document = JSON.parse(raw.replace(/^\uFEFF/, ''));
+    } catch {
+      throw new DesignFailure('INVALID_PROJECT', '设计项目文件已损坏');
+    }
+    const project = migrateProject(document);
+    if (project.id !== id) throw new DesignFailure('INVALID_PROJECT', '设计项目 ID 与文件目录不一致');
+    return project;
+  }
+
+  update(id: string, mutate: (project: DesignProject) => DesignProject): Promise<DesignProject> {
+    const dir = this.directory(id);
+    return this.serial(id, async () => {
+      const current = await this.open(id);
+      const next = this.nextRevision(current, mutate(current));
+      this.persist(dir, next);
+      return next;
+    });
+  }
+
+  save(id: string, baseRev: number, patch: Patch): Promise<DesignProject> {
+    return this.update(id, (current) => {
+      assertRev(current, baseRev);
+      const ops = patchSchema.safeParse(patch);
+      if (!ops.success || ops.data.some(({ op, path }) =>
+        !(path === '/brief' && op === 'replace') && !/^\/(?:name|cards|edges|assets|settings)(?:\/|$)/.test(path))) {
+        throw new DesignFailure('INVALID_PATCH', '修改包含无效操作或受保护字段');
+      }
+      const next = parseProject(applyPatch(current, ops.data), 'INVALID_PROJECT');
+      for (const asset of next.assets) {
+        const filename = assetFilename(asset);
+        if (!filename || !existsSync(join(this.directory(id), 'assets', filename))) {
+          throw new DesignFailure('INVALID_ASSET', '设计素材尚未导入或文件已丢失');
+        }
+      }
+      return next;
+    });
+  }
+
+  async remove(id: string): Promise<true> {
+    const dir = this.directory(id);
+    return this.serial(id, async () => {
+      await this.open(id);
+      await rm(dir, { recursive: true });
+      return true as const;
+    });
+  }
+
+  async importAsset(id: string, source: string): Promise<AssetRef> {
+    const dir = this.directory(id);
+    if (typeof source !== 'string' || !isAbsolute(source)) throw new DesignFailure('INVALID_ASSET', '请选择本地图片文件');
+    const ext = extname(source).toLowerCase();
+    const mime = IMAGE_TYPES[ext];
+    if (!mime) throw new DesignFailure('INVALID_ASSET', '暂不支持这种图片格式');
+    const info = await stat(source).catch(() => { throw new DesignFailure('INVALID_ASSET', '无法读取这张图片'); });
+    if (!info.isFile() || info.size > MAX_ASSET_BYTES) throw new DesignFailure('INVALID_ASSET', '请选择不超过 20 MB 的图片');
+    const assetId = randomUUID();
+    const file = `${assetId}${ext}`;
+    // AssetRef 使用便于持久化的相对路径，实际文件访问由项目目录和文件名组成。
+    const asset = { id: assetId, file: join('assets', file), mime };
+    return this.serial(id, async () => {
+      await this.open(id);
+      const temp = join(dir, 'assets', `${file}.tmp`);
+      const dest = join(dir, 'assets', file);
+      try {
+        await mkdir(join(dir, 'assets'), { recursive: true });
+        await copyFile(source, temp, constants.COPYFILE_EXCL);
+        if ((await stat(temp)).size > MAX_ASSET_BYTES) throw new DesignFailure('INVALID_ASSET', '请选择不超过 20 MB 的图片');
+        await rename(temp, dest);
+        return asset;
+      } catch (error) {
+        await Promise.allSettled([rm(temp, { force: true }), rm(dest, { force: true })]);
+        throw error;
+      }
+    });
+  }
+
+  async assetUrl(id: string, assetId: string): Promise<string> {
+    const project = await this.open(id);
+    const asset = project.assets.find((item) => item.id === assetId);
+    const filename = asset && assetFilename(asset);
+    if (!asset || !filename) {
+      throw new DesignFailure('NOT_FOUND', '找不到该设计素材');
+    }
+    const contents = await readFile(join(this.directory(id), 'assets', filename));
+    // Renderer 只把素材 URL 用作 <img> 的 src（SVG 的图像模式禁用脚本）。
+    return `data:${IMAGE_TYPES[extname(filename)]};base64,${contents.toString('base64')}`;
+  }
+
+  private nextRevision(current: DesignProject, next: DesignProject): DesignProject {
+    return parseProject({ ...next, id: current.id, schemaVersion: current.schemaVersion,
+      createdAt: current.createdAt, updatedAt: Date.now(), rev: current.rev + 1 }, 'INVALID_PROJECT');
+  }
+}

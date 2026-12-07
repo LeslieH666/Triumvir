@@ -1,10 +1,12 @@
 import { existsSync, statSync } from 'node:fs';
+import { spawn } from 'node:child_process';
 import { homedir } from 'node:os';
 import { join, posix, win32 } from 'node:path';
-import { Codex, type ThreadOptions } from '@openai/codex-sdk';
+import { createInterface } from 'node:readline';
+import { Codex, type ThreadEvent, type ThreadOptions } from '@openai/codex-sdk';
 import type { AgentEvent, AgentHealth, TaskSpec } from '@shared/types';
 import { locateCli, type CliLocateResult } from './cliLocator';
-import { collaborationPreamble, type AgentAdapter, type RunContext } from './types';
+import { collaborationPreamble, omitEnvironmentKeys, type AgentAdapter, type RunContext } from './types';
 
 const TEAM_MCP_TIMEOUT_SEC = 14400; // 4 小时，覆盖长耗时成员分派与两阶段方案评审
 
@@ -134,6 +136,11 @@ export class CodexAdapter implements AgentAdapter {
     if (!found) {
       throw new Error('本机找不到 Codex。请先安装，或在左侧 Agent 面板选择已有路径。');
     }
+    if (ctx.textOnly) {
+      const events = textOnlyEvents(found.path, task, ctx);
+      yield* translateEvents(events, () => undefined, true);
+      return;
+    }
 
     const mcpServers: Record<string, { url: string; default_tools_approval_mode: 'approve'; tool_timeout_sec?: number }> = {
       hub: { url: ctx.mcpUrl, default_tools_approval_mode: 'approve' },
@@ -186,40 +193,117 @@ export class CodexAdapter implements AgentAdapter {
     const { events } = await thread.runStreamed(prefix + task.prompt, {
       signal: ctx.signal,
     });
+    yield* translateEvents(events, () => thread.id ?? undefined);
+  }
+}
 
-    let threadId: string | undefined;
-    let lastMessage = '';
-    for await (const ev of events) {
-      switch (ev.type) {
-        case 'thread.started':
-          threadId = ev.thread_id;
-          yield { kind: 'session', sessionId: ev.thread_id };
-          break;
-        case 'item.completed': {
-          const item = ev.item;
-          if (item.type === 'agent_message') {
-            lastMessage = item.text;
-            yield { kind: 'text', text: item.text };
-          } else if (item.type === 'command_execution') {
-            yield { kind: 'tool', name: 'shell', detail: item.command };
-          } else if (item.type === 'file_change') {
-            yield { kind: 'tool', name: 'edit', detail: item.changes.map((c) => c.path).join(', ') };
-          } else if (item.type === 'mcp_tool_call') {
-            yield { kind: 'tool', name: `${item.server}.${item.tool}` };
-          } else if (item.type === 'error') {
-            // Codex 把配置提示（如启用了实验特性）也作为 error item 发出，不影响执行，直接忽略
-            if (!/^Under-development features enabled/i.test(item.message)) {
-              yield { kind: 'error', text: item.message };
-            }
-          }
-          break;
+async function* translateEvents(
+  events: AsyncIterable<ThreadEvent>, fallbackId: () => string | undefined, textOnly = false,
+): AsyncIterable<AgentEvent> {
+  let threadId: string | undefined;
+  let lastMessage = '';
+  for await (const ev of events) {
+    switch (ev.type) {
+      case 'thread.started':
+        threadId = ev.thread_id;
+        yield { kind: 'session', sessionId: ev.thread_id };
+        break;
+      case 'item.started':
+        if (textOnly && ['command_execution', 'file_change', 'mcp_tool_call', 'web_search'].includes(ev.item.type)) {
+          yield { kind: 'tool', name: ev.item.type };
         }
-        case 'turn.failed':
-          throw new Error(`Codex 执行失败：${ev.error.message}`);
-        case 'error':
-          throw new Error(`Codex 错误：${ev.message}`);
+        break;
+      case 'item.completed': {
+        const item = ev.item;
+        if (item.type === 'agent_message') {
+          lastMessage = item.text;
+          yield { kind: 'text', text: item.text };
+        } else if (item.type === 'command_execution') {
+          yield { kind: 'tool', name: 'shell', detail: item.command };
+        } else if (item.type === 'file_change') {
+          yield { kind: 'tool', name: 'edit', detail: item.changes.map((c) => c.path).join(', ') };
+        } else if (item.type === 'mcp_tool_call') {
+          yield { kind: 'tool', name: `${item.server}.${item.tool}` };
+        } else if (item.type === 'error') {
+          // Codex 把配置提示（如启用了实验特性）也作为 error item 发出，不影响执行，直接忽略
+          if (!/^Under-development features enabled/i.test(item.message)) {
+            yield { kind: 'error', text: item.message };
+          }
+        }
+        break;
       }
+      case 'turn.failed':
+        throw new Error(`Codex 执行失败：${ev.error.message}`);
+      case 'error':
+        throw new Error(`Codex 错误：${ev.message}`);
     }
-    yield { kind: 'done', output: lastMessage, sessionId: threadId ?? thread.id ?? undefined };
+  }
+  yield { kind: 'done', output: lastMessage, sessionId: threadId ?? fallbackId() };
+}
+
+// SDK 不暴露忽略用户配置、临时会话或 windowsHide；设计模式仍复用同一本机 CLI 和事件适配。
+async function* textOnlyEvents(bin: string, task: TaskSpec, ctx: RunContext): AsyncIterable<ThreadEvent> {
+  ctx.signal.throwIfAborted();
+  const env = omitEnvironmentKeys(buildCodexEnv(bin) ?? process.env,
+    ['OPENAI_API_KEY', 'CODEX_API_KEY', 'OPENAI_BASE_URL', 'CODEX_BASE_URL']);
+  const disabled = ['shell_tool', 'unified_exec', 'apps', 'plugins', 'hooks', 'image_generation', 'multi_agent', 'view_image'];
+  const args = [
+    'exec', '--json', '--ephemeral', '--ignore-user-config', '--ignore-rules', '--skip-git-repo-check',
+    '--sandbox', 'read-only', '--config', 'approval_policy="never"', '--config', 'web_search="disabled"',
+    '--config', 'force_login_method="chatgpt"',
+    ...disabled.flatMap((feature) => ['--disable', feature]),
+    ...(task.model ? ['--model', task.model] : []),
+    ...(task.effort ? ['--config', `model_reasoning_effort=${JSON.stringify(task.effort)}`] : []),
+    '-',
+  ];
+  const child = spawn(bin, args, { cwd: task.cwd, env, windowsHide: true });
+  const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+    child.once('close', (code, signal) => resolve({ code, signal }));
+  });
+  let processError: Error | undefined;
+  child.on('error', (error) => { processError = error; });
+  let forceStop: NodeJS.Timeout | undefined;
+  const stop = (): void => {
+    if (forceStop || child.exitCode !== null || child.signalCode !== null) return;
+    child.kill();
+    forceStop = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    }, 2000);
+    forceStop.unref();
+  };
+  ctx.signal.addEventListener('abort', stop, { once: true });
+  if (ctx.signal.aborted) stop();
+  let stderr = '';
+  child.stderr.setEncoding('utf8').on('data', (data: string) => { stderr = (stderr + data).slice(-1500); });
+  child.stdin.on('error', () => {});
+  child.stdin.end([ctx.systemPromptAppend, task.prompt].filter(Boolean).join('\n\n'));
+  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  try {
+    let turnError: string | undefined;
+    for await (const line of lines) {
+      let event: ThreadEvent;
+      try {
+        event = JSON.parse(line) as ThreadEvent;
+      } catch {
+        // CLI 也可能把诊断文字写到 stdout。
+        continue;
+      }
+      if (event?.type === 'turn.failed') turnError = event.error.message;
+      else if (event?.type === 'error') turnError = event.message;
+      else if (event?.type) yield event;
+    }
+    const { code, signal } = await exited;
+    ctx.signal.throwIfAborted();
+    if (code !== 0 || turnError || processError) {
+      const details = [processError?.message, turnError, stderr.trim()].filter(Boolean).join('\n');
+      throw new Error(`Codex 设计会话退出（${code ?? signal ?? '无退出码'}）${details ? `：${details}` : ''}`);
+    }
+  } finally {
+    lines.close();
+    stop();
+    // close 在进程退出且标准流关闭后发出，随后才允许清理其 cwd。
+    await exited;
+    clearTimeout(forceStop);
+    ctx.signal.removeEventListener('abort', stop);
   }
 }

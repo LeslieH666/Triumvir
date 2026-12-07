@@ -1,0 +1,97 @@
+// 用法：node scripts/design-smoke.mjs [codex|claude|antigravity] [--brief-only]
+// 需要本机已登录对应订阅。会消耗订阅额度，在临时目录创建并清理测试项目。
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createServer } from 'vite';
+
+const [agent = 'codex', mode, ...extra] = process.argv.slice(2);
+const providers = { codex: 'openai', claude: 'anthropic', antigravity: 'google' };
+if (!Object.hasOwn(providers, agent) || (mode !== undefined && mode !== '--brief-only') || extra.length) {
+  console.error('用法：node scripts/design-smoke.mjs [codex|claude|antigravity] [--brief-only]');
+  process.exit(2);
+}
+const briefOnly = mode === '--brief-only';
+const route = { agent, channel: 'subscription', provider: providers[agent] };
+const userData = await mkdtemp(join(tmpdir(), 'triumvir-design-smoke-'));
+const server = await createServer({
+  configFile: false, logLevel: 'error', resolve: { alias: { '@shared': join(import.meta.dirname, '..', 'src', 'shared') } },
+  server: { middlewareMode: true, hmr: false },
+});
+try {
+  const [{ DesignStore }, { DesignGenerator }, { adapters }, quotaModule] = await Promise.all([
+    server.ssrLoadModule('/src/main/design/store.ts'),
+    server.ssrLoadModule('/src/main/design/generate.ts'),
+    server.ssrLoadModule('/src/main/agents/registry.ts'),
+    server.ssrLoadModule('/src/main/quota/' + agent + '.ts'),
+  ]);
+  const getQuota = async (label) => {
+    const signal = AbortSignal.timeout(10_000);
+    try {
+      const quota = await (agent === 'codex' ? quotaModule.fetchCodexQuota(signal)
+        : agent === 'claude' ? quotaModule.fetchClaudeQuota(signal) : quotaModule.fetchAntigravityQuota(undefined, signal));
+      console.log(label, JSON.stringify(quota.ok
+        ? { fiveHour: quota.fiveHour, weekly: quota.weekly, activeGroup: quota.activeGroup, stale: quota.stale }
+        : { status: '当前无法读取订阅额度', reason: quota.error }));
+    } catch {
+      console.log(label, '当前无法读取订阅额度');
+    }
+  };
+
+  const store = new DesignStore(userData);
+  const generator = new DesignGenerator(store, userData, adapters, route, !briefOnly);
+  let project = await store.create('金融投资概览 · 订阅冒烟');
+  const run = async (op) => {
+    console.log(op.kind, JSON.stringify(await generator.estimate(project.id, op)));
+    await new Promise((resolve, reject) => {
+      let failure;
+      generator.generate(project.id, op, project.rev, (progress) => {
+        if (progress.type === 'error') failure = progress.error;
+        if (progress.type === 'brief') console.log('  简报', progress.brief.pages.length, '页，rev', progress.rev);
+        if (progress.type === 'card') console.log('  候选', progress.card.spec.name, 'rev', progress.rev, progress.edge ? '已连接父卡片' : '');
+        if (progress.type === 'done') {
+          if (failure) reject(new Error(failure.code + ' · ' + failure.message));
+          else resolve();
+        }
+      }).catch(reject);
+    });
+    project = await store.open(project.id);
+  };
+
+  await getQuota('订阅额度（前）');
+  try {
+    await run({ kind: 'brief', text: '为个人投资者做一个中文投资概览，规划一个页面。展示虚构组合指标和持仓走势，界面简洁。' });
+    if (briefOnly) {
+      if (!project.brief || !project.mockData || project.rev !== 1 || project.cards.length) {
+        throw new Error('简报及模拟数据未按契约保存');
+      }
+      console.log('brief 冒烟通过', JSON.stringify({
+        summary: project.brief.summary, pages: project.brief.pages.map(({ name }) => name),
+        mockDataKeys: Object.keys(project.mockData), rev: project.rev,
+      }));
+    } else {
+      await run({ kind: 'diverge', routes: [route] });
+      const parent = project.cards.find((card) => card.kind === 'candidate');
+      if (!parent?.spec.pages[0].blocks[0]) throw new Error('发散结果缺少可调整的区块');
+      const path = '/pages/0/blocks/0';
+      project = await store.save(project.id, project.rev, [{
+        op: 'add', path: '/cards/0/annotations/-',
+        value: { id: 'smoke-note', path, text: '将此区块的标题改为「组合概览」', createdAt: Date.now() },
+      }]);
+      await run({ kind: 'refine', parentCardId: parent.id, path, annotationIds: ['smoke-note'], variants: 1, routes: [route] });
+      if (project.cards.length !== 2 || project.edges.length !== 1 || project.edges[0].from !== parent.id ||
+          project.cards[1].spec.pages[0].blocks[0].title !== '组合概览') {
+        throw new Error('局改结果、派生边或标题不符合预期');
+      }
+      console.log('冒烟通过：brief → diverge → refine，2 张候选卡片、1 条派生边，rev', project.rev);
+    }
+  } finally {
+    await getQuota('订阅额度（后）');
+  }
+} catch (error) {
+  console.error('冒烟失败：', error instanceof Error ? error.message : error);
+  process.exitCode = 1;
+} finally {
+  await server.close();
+  await rm(userData, { recursive: true, force: true });
+}

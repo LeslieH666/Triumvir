@@ -1,0 +1,100 @@
+{
+  "specVersion": 1,
+  "name": "深色专业终端",
+  "rationale": "深底高对比，数字用等宽字体对齐；涨绿跌红，主色只用于可操作元素，信息密度偏高。",
+  "tokens": {
+    "mode": "dark",
+    "color": {
+      "bg": "#0b0e13",
+      "surface": "#131820",
+      "surfaceAlt": "#1a212b",
+      "border": "#242c38",
+      "text": "#e6e9ef",
+      "textMuted": "#8590a2",
+      "primary": "#3d8bfd",
+      "primaryText": "#ffffff",
+      "accent": "#a37cf0",
+      "positive": "#22b573",
+      "negative": "#ef5350",
+      "warning": "#f2a93b"
+    },
+    "font": {
+      "family": "-apple-system, 'PingFang SC', 'Segoe UI', 'Microsoft YaHei', sans-serif",
+      "mono": "'SF Mono', Menlo, Consolas, monospace",
+      "baseSize": 13,
+      "scale": 1.25,
+      "weightRegular": 400,
+      "weightBold": 600
+    },
+    "space": { "unit": 4 },
+    "radius": { "sm": 4, "md": 8, "lg": 12 },
+    "density": "compact",
+    "shadow": "subtle"
+  },
+  "components": {
+    "nav": "sidebar",
+    "button": "solid",
+    "card": "bordered",
+    "table": "lined",
+    "chart": "area",
+    "input": "filled"
+  },
+  "pages": [
+    {
+      "id": "overview",
+      "name": "资产总览",
+      "layout": "sidebar",
+      "blocks": [
+        { "id": "hdr", "type": "header", "title": "资产总览", "props": { "subtitle": "更新于 15:00 · 沪深收盘", "search": "搜索代码 / 名称", "actions": ["转入", "交易"] } },
+        { "id": "kpis", "type": "kpi-row", "dataKey": "kpis" },
+        { "id": "perf", "type": "area-chart", "title": "账户收益走势", "span": 8, "dataKey": "performance" },
+        { "id": "alloc", "type": "donut", "title": "资产配置", "span": 4, "dataKey": "allocation" },
+        {
+          "id": "body",
+          "type": "grid",
+          "children": [
+            {
+              "id": "tabs",
+              "type": "tabs",
+              "span": 8,
+              "props": { "tabs": ["持仓", "当日委托"] },
+              "children": [
+                { "id": "pos", "type": "table", "dataKey": "positions" },
+                { "id": "orders", "type": "table", "dataKey": "orders" }
+              ]
+            },
+            {
+              "id": "side",
+              "type": "stack",
+              "span": 4,
+              "children": [
+                { "id": "watch", "type": "watchlist", "title": "自选", "dataKey": "watchlist" },
+                { "id": "news", "type": "news-list", "title": "要闻", "dataKey": "news" }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "trade",
+      "name": "交易",
+      "layout": "split",
+      "blocks": [
+        { "id": "t-hdr", "type": "header", "title": "贵州茅台 600519", "props": { "subtitle": "1,688.00  +1.82%", "actions": ["加自选"] } },
+        { "id": "kline", "type": "candle-chart", "title": "日 K", "dataKey": "kline", "props": { "periods": ["分时", "日K", "周K", "月K"], "height": 260 } },
+        { "id": "vol", "type": "bar-chart", "title": "成交量（万手）", "dataKey": "volume", "props": { "height": 120 } },
+        { "id": "order", "type": "order-form", "title": "下单", "span": 4, "props": { "symbol": "600519 贵州茅台" } },
+        { "id": "funds", "type": "card-grid", "title": "相关基金", "span": 4, "dataKey": "funds", "props": { "columns": 1 } },
+        { "id": "risk", "type": "custom", "customId": "risk-badge", "span": 4 }
+      ]
+    }
+  ],
+  "custom": [
+    {
+      "id": "risk-badge",
+      "html": "<div class=\"badge\"><strong>风险等级 R3</strong><span>中风险 · 适合平衡型投资者</span></div>",
+      "css": ".badge{display:flex;flex-direction:column;gap:4px;padding:12px;border-radius:8px;border:1px solid {{color.warning}};color:{{color.text}}} .badge span{color:{{color.textMuted}};font-size:12px}"
+    }
+  ]
+}

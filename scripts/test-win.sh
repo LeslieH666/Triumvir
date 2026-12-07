@@ -7,6 +7,8 @@
 # 3. npm run typecheck、npm run build
 # 4. --gui：通过“交互式”计划任务把 Electron 启动到 Windows 桌面（SSH 会话没有桌面），
 #    等待后截屏，把截图和 Electron 日志拉回 .win-test/<目录名>/
+#    --view <chat|canvas|design>：配合 --gui 使用。启动时额外开 DevTools 端口（只监听 127.0.0.1），
+#    等待后由 scripts/win-set-view.ps1 预置 persisted 的 mainView 并刷新，再截图；不传时行为不变
 #    --dist：额外执行 electron-builder --win，并把安装包拉回 .win-test/<目录名>/
 #
 # 前提：~/.ssh/config 中有 Host win（免密），Windows 用户保持登录在桌面
@@ -29,21 +31,28 @@ WIN_CHANNEL="${WIN_CHANNEL:-}"
 WIN_PUBLISH_URL="${WIN_PUBLISH_URL:-}"
 NAME="$(basename "${DIR//\\//}")"
 OUT="$ROOT/.win-test/$NAME"
-GUI=0; DIST=0
+GUI=0; DIST=0; VIEW=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --gui) GUI=1; shift ;;
+    --view) VIEW="${2:-}"; shift 2 ;;
     --dist) DIST=1; shift ;;
     --version) WIN_VERSION="${2:-}"; shift 2 ;;
     --channel) WIN_CHANNEL="${2:-}"; shift 2 ;;
     --publish-url) WIN_PUBLISH_URL="${2:-}"; shift 2 ;;
-    *) echo "未知参数：$1（可用 --gui --dist --version <ver> --channel <ch> --publish-url <url>）" >&2; exit 2 ;;
+    *) echo "未知参数：$1（可用 --gui --view <chat|canvas|design> --dist --version <ver> --channel <ch> --publish-url <url>）" >&2; exit 2 ;;
   esac
 done
+case "$VIEW" in
+  ''|chat|canvas|design) ;;
+  *) echo "--view 只支持 chat / canvas / design" >&2; exit 2 ;;
+esac
+if [ -n "$VIEW" ] && [ "$GUI" != 1 ]; then echo "--view 需要和 --gui 一起使用" >&2; exit 2; fi
 DIR_FWD="/${DIR//\\//}"          # scp 路径形式：/C:/triumvir
 TASK="TriumvirSmoke-$NAME"
 # 每个目录一个独立的 MCP 端口（47900-47999），避免多个实例同时运行时 EADDRINUSE
 PORT=$((47900 + $(printf '%s' "$NAME" | cksum | cut -d' ' -f1) % 100))
+CDP_PORT=$((PORT + 1000))   # --view 用的 DevTools 端口（48900-48999）
 mkdir -p "$OUT"
 
 # 远端执行 PowerShell 脚本：写入本地临时文件 → scp → 执行，避免多层引号转义
@@ -142,15 +151,18 @@ EOF
 fi
 
 if [ "$GUI" = 1 ]; then
-  echo "▸ 在 Windows 桌面启动并截图（等待 ${WAIT}s）"
+  echo "▸ 在 Windows 桌面启动并截图（等待 ${WAIT}s${VIEW:+，然后切到 $VIEW 视图}）"
   remote_ps <<EOF
 \$dir = '$DIR'
 @"
 Get-CimInstance Win32_Process -Filter "Name='electron.exe'" | Where-Object { \`\$_.CommandLine -like '*\$dir\\*' } | ForEach-Object { Stop-Process -Id \`\$_.ProcessId -Force }
-Remove-Item '\$dir\smoke.png','\$dir\smoke.txt' -ErrorAction SilentlyContinue
+Remove-Item '\$dir\smoke.png','\$dir\smoke-window.png','\$dir\smoke.txt' -ErrorAction SilentlyContinue
 \`\$env:AGENT_HUB_MCP_PORT = '$PORT'
-\`\$p = Start-Process -FilePath '\$dir\node_modules\electron\dist\electron.exe' -ArgumentList '"\$dir"' -WorkingDirectory '\$dir' -RedirectStandardError '\$dir\electron-err.log' -RedirectStandardOutput '\$dir\electron-out.log' -PassThru
+\`\$a = @('"\$dir"'); if ('$VIEW') { \`\$a = @('--remote-debugging-port=$CDP_PORT') + \`\$a }
+\`\$p = Start-Process -FilePath '\$dir\node_modules\electron\dist\electron.exe' -ArgumentList \`\$a -WorkingDirectory '\$dir' -RedirectStandardError '\$dir\electron-err.log' -RedirectStandardOutput '\$dir\electron-out.log' -PassThru
 Start-Sleep -Seconds $WAIT
+\`\$view = 'default'
+if ('$VIEW') { try { \`\$view = (& '\$dir\scripts\win-set-view.ps1' -Port $CDP_PORT -View '$VIEW') -join ' ' } catch { \`\$view = "error: \`\$_" } }
 # 声明 DPI 感知，否则在 125% 等缩放下只能截到屏幕左上角的一部分
 Add-Type -Namespace Win32 -Name Dpi -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetProcessDPIAware();'
 [Win32.Dpi]::SetProcessDPIAware() | Out-Null
@@ -159,8 +171,10 @@ Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 \`\$bmp = New-Object System.Drawing.Bitmap \`\$b.Width, \`\$b.Height
 [System.Drawing.Graphics]::FromImage(\`\$bmp).CopyFromScreen(\`\$b.Location, [System.Drawing.Point]::Empty, \`\$b.Size)
 \`\$bmp.Save('\$dir\smoke.png', [System.Drawing.Imaging.ImageFormat]::Png)
+# --view：另外截取应用窗口本身（不受其他窗口遮挡）
+if ('$VIEW') { try { \`\$view += ' ' + (& '\$dir\scripts\win-capture-window.ps1' -ProcessId \`\$p.Id -Out '\$dir\smoke-window.png') } catch { \`\$view += " capture-error: \`\$_" } }
 \`\$titles = (Get-Process electron -ErrorAction SilentlyContinue | Where-Object MainWindowTitle | ForEach-Object MainWindowTitle) -join ' | '
-"alive=\`\$(-not \`\$p.HasExited) exitCode=\`\$(\`\$p.ExitCode) windows=\`\$titles" | Out-File '\$dir\smoke.txt' -Encoding utf8
+"alive=\`\$(-not \`\$p.HasExited) exitCode=\`\$(\`\$p.ExitCode) windows=\`\$titles view=\`\$view" | Out-File '\$dir\smoke.txt' -Encoding utf8
 "@ | Set-Content "\$dir\smoke.ps1" -Encoding UTF8
 \$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 \$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \`"\$dir\smoke.ps1\`""
@@ -169,11 +183,15 @@ Register-ScheduledTask -TaskName '$TASK' -Action \$action -Principal \$principal
 # 先删除上次的结果，否则等待循环会读到旧的 smoke.txt
 Remove-Item "\$dir\smoke.png","\$dir\smoke.txt" -ErrorAction SilentlyContinue
 Start-ScheduledTask -TaskName '$TASK'
-for (\$i = 0; \$i -lt ($WAIT + 40) -and -not (Test-Path "\$dir\smoke.txt"); \$i++) { Start-Sleep 1 }
+for (\$i = 0; \$i -lt ($WAIT + 80) -and -not (Test-Path "\$dir\smoke.txt"); \$i++) { Start-Sleep 1 }
 if (-not (Test-Path "\$dir\smoke.txt")) { throw '截图超时：Windows 用户是否已登录桌面？' }
 Get-Content "\$dir\smoke.txt"
 EOF
   scp -q "$HOST:$DIR_FWD/smoke.png" "$OUT/smoke.png"
+  if [ -n "$VIEW" ]; then
+    rm -f "$OUT/smoke-window.png"  # 只在 --view 时更新窗口截图，避免拿到旧图
+    scp -q "$HOST:$DIR_FWD/smoke-window.png" "$OUT/smoke-window.png" 2>/dev/null && echo "  窗口截图（不受遮挡）：$OUT/smoke-window.png"
+  fi
   scp -q "$HOST:$DIR_FWD/electron-err.log" "$OUT/electron-err.log" 2>/dev/null || true
   scp -q "$HOST:$DIR_FWD/electron-out.log" "$OUT/electron-out.log" 2>/dev/null || true
   echo "  截图：$OUT/smoke.png"

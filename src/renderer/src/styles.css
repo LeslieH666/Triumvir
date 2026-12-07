@@ -32,6 +32,9 @@
 .rightbar { grid-row: 2; grid-column: 3; }
 .app.left-collapsed .canvas, .app.left-collapsed .chat-main, .app.left-collapsed .settings-main, .app.left-collapsed .rightbar { grid-column: 2; }
 .library-main, .settings-main { position: relative; z-index: 1; }
+/* 只有一列的布局（设计视图、无侧栏的整页视图）：所有主区域（包括隐藏中的）都放进这一列，
+   否则隐藏的对话 / 画布仍占 grid-column: 2，会撑出一个看不见却占宽度的隐式列 */
+.app.view-design.left-collapsed > main, .app.is-full-page.left-collapsed > main { grid-column: 1 / -1; }
 /* 隐藏中的视图保持挂载（草稿、滚动位置不丢），visibility 让它不可见、不可点、不在 Tab 顺序里 */
 .work-main[data-view-hidden] { visibility: hidden; }
 .rightbar[data-view-hidden] { display: none; }

@@ -1,4 +1,5 @@
 import { existsSync } from 'node:fs';
+import { spawn } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -6,7 +7,7 @@ import { query, type SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import type { AgentEvent, AgentHealth, TaskSpec } from '@shared/types';
 import { CLAUDE_LOGIN_ERROR, claudeToken } from '../quota/claude';
 import { locateCli, type CliLocateResult } from './cliLocator';
-import { collaborationPreamble, type AgentAdapter, type RunContext } from './types';
+import { collaborationPreamble, omitEnvironmentKeys, type AgentAdapter, type RunContext } from './types';
 
 const CLAUDE_PROVIDERS = ['BEDROCK', 'VERTEX', 'FOUNDRY', 'MANTLE', 'ANTHROPIC_AWS', 'ANTHROPIC_GOOGLE_CLOUD'];
 const TEAM_MCP_TIMEOUT_MS = 4 * 3600 * 1000;
@@ -105,6 +106,22 @@ export class ClaudeAdapter implements AgentAdapter {
             ? { team: { type: 'http', url: ctx.teamMcpUrl, alwaysLoad: true, timeout: TEAM_MCP_TIMEOUT_MS } }
             : {}),
         },
+        ...(ctx.textOnly && {
+          resume: undefined,
+          tools: [],
+          allowedTools: [],
+          settingSources: [],
+          strictMcpConfig: true,
+          mcpServers: {},
+          persistSession: false,
+          maxTurns: 1,
+          permissionMode: 'dontAsk' as const,
+          canUseTool: async () => ({ behavior: 'deny' as const, message: '设计会话已关闭工具' }),
+          systemPrompt: ctx.systemPromptAppend ?? '',
+          env: omitEnvironmentKeys(process.env, ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL',
+            'CLAUDECODE', ...CLAUDE_PROVIDERS.map((name) => `CLAUDE_CODE_USE_${name}`)]),
+          spawnClaudeCodeProcess: ({ command, args, ...opts }) => spawn(command, args, { ...opts, windowsHide: true }),
+        }),
       },
     });
 

@@ -1,0 +1,343 @@
+/**
+ * 设计项目的前端状态（external store，写法同 quotaStore）。
+ *
+ * 本地修改（移动卡片、批注、本地调整、混搭）：
+ *   生成补丁 → 立即在内存应用 → 记入撤销栈 → 防抖后用 save(id, baseRev, patch) 持久化。
+ * CONFLICT：重新 open，把未确认的补丁重放到最新项目上再提交；重放失败则以服务端为准并提示。
+ * 生成（generate）的结果由主进程写入项目，经 onProgress 推送到这里。
+ */
+import { useSyncExternalStore } from 'react';
+import { AGENT_LABELS } from '@shared/types';
+import { applyPatch, invertPatch } from '@shared/design/patch';
+import type { DesignOp, DesignProgress, DesignProject, DesignProjectSummary, DesignRoute, Patch } from '@shared/design/types';
+import { designApi } from './api';
+
+export interface UndoEntry {
+  forward: Patch;
+  inverse: Patch;
+  label: string;
+  /** 连续的同类调整（如拖动取色器）合并为一步 */
+  mergeKey?: string;
+  at: number;
+}
+
+export interface TaskInfo {
+  taskId: string;
+  kind: DesignOp['kind'];
+  status: 'running' | 'done' | 'error';
+  started: DesignRoute[];
+  cards: number;
+  errors: string[];
+}
+
+export interface DesignState {
+  list: DesignProjectSummary[] | null;
+  project: DesignProject | null;
+  /** 正在打开的项目 id */
+  opening: string | null;
+  error: string | null;
+  undo: UndoEntry[];
+  redo: UndoEntry[];
+  /** 有未提交或提交中的本地修改 */
+  dirty: boolean;
+  tasks: Record<string, TaskInfo>;
+}
+
+const INITIAL: DesignState = { list: null, project: null, opening: null, error: null, undo: [], redo: [], dirty: false, tasks: {} };
+let state: DesignState = INITIAL;
+const listeners = new Set<() => void>();
+
+/** 已在本地应用、尚未提交的补丁 */
+let pending: Patch = [];
+let inflight: Promise<void> | null = null;
+let timer: ReturnType<typeof setTimeout> | null = null;
+let unsubscribeProgress: (() => void) | null = null;
+
+export const SAVE_DELAY = 400;
+const UNDO_LIMIT = 100;
+const MERGE_WINDOW = 1200;
+
+function set(patch: Partial<DesignState>): void {
+  state = { ...state, ...patch };
+  listeners.forEach((l) => l());
+}
+
+export function getDesignState(): DesignState {
+  return state;
+}
+
+function subscribe(l: () => void): () => void {
+  listeners.add(l);
+  return () => listeners.delete(l);
+}
+
+export function useDesign(): DesignState {
+  return useSyncExternalStore(subscribe, () => state);
+}
+
+/** 测试用：重置模块状态 */
+export function resetDesignStore(): void {
+  if (timer) clearTimeout(timer);
+  unsubscribeProgress?.();
+  unsubscribeProgress = null;
+  timer = null;
+  pending = [];
+  inflight = null;
+  state = INITIAL;
+  listeners.forEach((l) => l());
+}
+
+const message = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+
+export function setDesignError(error: string | null): void {
+  set({ error });
+}
+
+// ───────────────────────── 项目列表 ─────────────────────────
+
+function listenProgress(): void {
+  if (unsubscribeProgress) return;
+  unsubscribeProgress = designApi().onProgress(onProgress);
+}
+
+export async function loadProjects(): Promise<void> {
+  listenProgress();
+  const r = await designApi().list();
+  if (r.ok) set({ list: [...r.value].sort((a, b) => b.updatedAt - a.updatedAt) });
+  else set({ error: r.error.message, list: state.list ?? [] });
+}
+
+export async function createProject(name: string): Promise<boolean> {
+  await flush();
+  const r = await designApi().create(name.trim() || '未命名设计');
+  if (!r.ok) return set({ error: r.error.message }), false;
+  setProject(r.value);
+  void loadProjects();
+  return true;
+}
+
+function setProject(p: DesignProject | null): void {
+  pending = [];
+  set({ project: p, undo: [], redo: [], dirty: false, opening: null, error: null });
+}
+
+export async function openProject(id: string): Promise<boolean> {
+  if (state.project?.id === id) return true;
+  await flush();
+  listenProgress();
+  set({ opening: id });
+  const r = await designApi().open(id);
+  if (!r.ok) return set({ opening: null, error: r.error.message }), false;
+  setProject(r.value);
+  return true;
+}
+
+export async function removeProject(id: string): Promise<void> {
+  if (state.project?.id === id) {
+    if (timer) clearTimeout(timer);
+    pending = [];
+    setProject(null);
+  }
+  const r = await designApi().remove(id);
+  if (!r.ok) set({ error: r.error.message });
+  await loadProjects();
+}
+
+export async function renameProject(name: string): Promise<void> {
+  const p = state.project;
+  const n = name.trim();
+  if (!p || !n || n === p.name) return;
+  commit([{ op: 'replace', path: '/name', value: n }], '重命名');
+}
+
+// ───────────────────────── 本地修改 ─────────────────────────
+
+/**
+ * 应用一个本地补丁（项目根路径）。返回 false 表示补丁无效（未应用）。
+ * undoable=false 用于不进入撤销栈的修改。
+ */
+export function commit(patch: Patch, label: string, opts: { mergeKey?: string; undoable?: boolean } = {}): boolean {
+  const p = state.project;
+  if (!p || !patch.length) return false;
+  let next: DesignProject;
+  let inverse: Patch;
+  try {
+    inverse = invertPatch(p, patch);
+    next = applyPatch(p, patch);
+  } catch (e) {
+    set({ error: message(e) });
+    return false;
+  }
+  pending.push(...patch);
+  let undo = state.undo;
+  if (opts.undoable !== false) {
+    const last = undo[undo.length - 1];
+    const now = Date.now();
+    if (opts.mergeKey && last?.mergeKey === opts.mergeKey && now - last.at < MERGE_WINDOW) {
+      // 合并：保留第一步的逆补丁，正向补丁取最新
+      undo = [...undo.slice(0, -1), { ...last, forward: [...last.forward, ...patch], inverse: [...inverse, ...last.inverse], at: now }];
+    } else {
+      undo = [...undo, { forward: patch, inverse, label, mergeKey: opts.mergeKey, at: now }].slice(-UNDO_LIMIT);
+    }
+  }
+  set({ project: next, undo, redo: opts.undoable === false ? state.redo : [], dirty: true, error: null });
+  scheduleSave();
+  return true;
+}
+
+function replay(entry: UndoEntry, dir: 'undo' | 'redo'): boolean {
+  const p = state.project;
+  if (!p) return false;
+  const patch = dir === 'undo' ? entry.inverse : entry.forward;
+  try {
+    const next = applyPatch(p, patch);
+    pending.push(...patch);
+    set({ project: next, dirty: true });
+    scheduleSave();
+    return true;
+  } catch (e) {
+    // 项目已被生成结果等改动，无法再撤销到这一步
+    set({ error: `无法${dir === 'undo' ? '撤销' : '重做'}「${entry.label}」：${message(e)}`, undo: [], redo: [] });
+    return false;
+  }
+}
+
+export function undo(): void {
+  const entry = state.undo[state.undo.length - 1];
+  if (!entry) return;
+  set({ undo: state.undo.slice(0, -1) });
+  if (replay(entry, 'undo')) set({ redo: [...state.redo, entry] });
+}
+
+export function redo(): void {
+  const entry = state.redo[state.redo.length - 1];
+  if (!entry) return;
+  set({ redo: state.redo.slice(0, -1) });
+  if (replay(entry, 'redo')) set({ undo: [...state.undo, entry] });
+}
+
+function scheduleSave(): void {
+  if (timer) clearTimeout(timer);
+  timer = setTimeout(() => void flush(), SAVE_DELAY);
+}
+
+/** 立即提交所有未提交的补丁（生成前、切换项目前调用） */
+export async function flush(): Promise<void> {
+  if (timer) clearTimeout(timer);
+  timer = null;
+  while (inflight) await inflight;
+  const p = state.project;
+  if (!p || !pending.length) {
+    if (state.dirty && !pending.length) set({ dirty: false });
+    return;
+  }
+  const ops = pending;
+  pending = [];
+  inflight = send(p.id, p.rev, ops, 0).finally(() => {
+    inflight = null;
+  });
+  await inflight;
+  if (pending.length) await flush();
+  else set({ dirty: false });
+}
+
+async function send(id: string, baseRev: number, ops: Patch, attempt: number): Promise<void> {
+  const r = await designApi().save(id, baseRev, ops);
+  if (state.project?.id !== id) return;
+  if (r.ok) {
+    set({ project: { ...state.project, rev: r.value.rev } });
+    return;
+  }
+  if (r.error.code === 'CONFLICT' && attempt < 3) return merge(id, ops, attempt);
+  // 其他错误：以服务端为准
+  await reload(id, `保存失败：${r.error.message}`);
+}
+
+/** CONFLICT：取最新项目，把本地未确认的修改重放上去再提交 */
+async function merge(id: string, ops: Patch, attempt: number): Promise<void> {
+  const r = await designApi().open(id);
+  if (state.project?.id !== id) return;
+  if (!r.ok) return set({ error: r.error.message });
+  const server = r.value;
+  try {
+    const mine = applyPatch(server, ops);
+    const local = applyPatch(mine, pending);
+    set({ project: local });
+  } catch {
+    pending = [];
+    set({ project: server, undo: [], redo: [], error: '项目已在别处更新，部分本地修改无法合并，已同步为最新版本' });
+    return;
+  }
+  await send(id, server.rev, ops, attempt + 1);
+}
+
+async function reload(id: string, error: string): Promise<void> {
+  pending = [];
+  const r = await designApi().open(id);
+  if (state.project?.id !== id) return;
+  set({ project: r.ok ? r.value : state.project, undo: [], redo: [], error });
+}
+
+// ───────────────────────── 生成 ─────────────────────────
+
+export async function generate(op: DesignOp): Promise<string | null> {
+  await flush();
+  const p = state.project;
+  if (!p) return null;
+  const r = await designApi().generate(p.id, op, p.rev);
+  if (!r.ok) return set({ error: r.error.message }), null;
+  const t: TaskInfo = { taskId: r.value.taskId, kind: op.kind, status: 'running', started: [], cards: 0, errors: [] };
+  set({ tasks: { ...state.tasks, [t.taskId]: t } });
+  return t.taskId;
+}
+
+export async function cancelTask(taskId: string): Promise<void> {
+  const r = await designApi().cancel(taskId);
+  if (!r.ok) set({ error: r.error.message });
+}
+
+function updateTask(taskId: string, f: (t: TaskInfo) => Partial<TaskInfo>): void {
+  const t = state.tasks[taskId];
+  if (t) set({ tasks: { ...state.tasks, [taskId]: { ...t, ...f(t) } } });
+}
+
+const settled = (): boolean => !pending.length && !inflight;
+
+export function onProgress(e: DesignProgress): void {
+  if (e.type === 'started') updateTask(e.taskId, (t) => ({ started: [...t.started, e.route] }));
+  else if (e.type === 'error') {
+    updateTask(e.taskId, (t) => ({ errors: [...t.errors, e.error.message] }));
+    if (state.project?.id === e.projectId) set({ error: e.route ? `${AGENT_LABELS[e.route.agent]}：${e.error.message}` : e.error.message });
+  }
+  else if (e.type === 'done') updateTask(e.taskId, (t) => ({ status: t.errors.length && !t.cards ? 'error' : 'done' }));
+  else if (e.type === 'card') updateTask(e.taskId, (t) => ({ cards: t.cards + 1 }));
+
+  const p = state.project;
+  if (!p || p.id !== e.projectId) {
+    if (e.type === 'done') void loadProjects();
+    return;
+  }
+  if (e.type === 'card') {
+    const has = p.cards.some((c) => c.id === e.card.id);
+    const hasEdge = !e.edge || p.edges.some((x) => x.id === e.edge!.id);
+    set({
+      project: {
+        ...p,
+        // 本地没有未提交的修改时直接对齐版本号；否则保持旧版本，提交时走 CONFLICT 合并
+        rev: settled() ? Math.max(p.rev, e.rev) : p.rev,
+        cards: has ? p.cards : [...p.cards, e.card],
+        edges: hasEdge ? p.edges : [...p.edges, e.edge!],
+      },
+    });
+  } else if (e.type === 'brief') {
+    // 简报与模拟数据一起生成，事件里只有简报：空闲时重新打开以取得模拟数据
+    if (settled()) {
+      void designApi()
+        .open(p.id)
+        .then((r) => {
+          if (r.ok && state.project?.id === p.id && settled()) set({ project: r.value });
+        });
+    }
+    set({ project: { ...p, brief: e.brief, rev: settled() ? Math.max(p.rev, e.rev) : p.rev } });
+  }
+}

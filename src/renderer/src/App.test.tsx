@@ -1,6 +1,8 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import type { RunEvent, Workflow } from '@shared/types';
+import { createDesignMock } from './test/hubMock';
+import { resetDesignStore } from './design/designStore';
 
 /**
  * App 级集成测试：window.hub 用 Proxy 兜底——on* 订阅记录监听者并返回退订函数，
@@ -43,6 +45,7 @@ function installHub(platform = 'darwin'): void {
         if (name === 'platform') return platform;
         if (name === 'then') return undefined;
         if (name === 'pathForFile') return (fns[name] ??= vi.fn(() => ''));
+        if (name === 'design') return (fns[name] ??= createDesignMock());
         if (name.startsWith('on')) {
           return (fns[name] ??= vi.fn((cb: (...a: unknown[]) => void) => {
             (subs[name] ??= new Set()).add(cb);
@@ -71,6 +74,7 @@ beforeAll(async () => {
 });
 beforeEach(() => {
   localStorage.clear();
+  resetDesignStore();
   for (const k of Object.keys(subs)) delete subs[k];
   installHub();
 });
@@ -81,6 +85,7 @@ const renderApp = async (): Promise<void> => {
   await screen.findByRole('button', { name: /^设置$|打开设置/ });
 };
 const settingsBtn = (): HTMLElement => screen.getByRole('button', { name: '设置' });
+const viewTab = (name: string): HTMLElement => within(document.querySelector('.toolbar') as HTMLElement).getByRole('tab', { name });
 const composer = (): HTMLTextAreaElement => document.querySelector('.chat-main textarea') as HTMLTextAreaElement;
 
 describe('App · 设置页与工作视图', () => {
@@ -169,5 +174,92 @@ describe('App · 设置页与工作视图', () => {
     localStorage.setItem('projects', '{}');
     await renderApp();
     expect(document.querySelector('.chat-main')).not.toBeNull();
+  });
+
+  it('设计：切到「设计」再切回，对话草稿与画布的未保存修改都原样保留', async () => {
+    await renderApp();
+    fireEvent.change(composer(), { target: { value: '帮我写个登录页' } });
+    const chat = document.querySelector('.chat-main')!;
+
+    fireEvent.click(viewTab('设计'));
+    expect(JSON.parse(localStorage.getItem('mainView')!)).toBe('design');
+    const designMain = document.querySelector('.design-main')!;
+    expect(designMain.hasAttribute('data-view-hidden')).toBe(false);
+    expect(chat.hasAttribute('data-view-hidden')).toBe(true); // 对话区只是隐藏，没有卸载
+    expect(document.querySelector('.rightbar')!.hasAttribute('data-view-hidden')).toBe(true);
+    expect(document.querySelector('.toolbar-title-text')!.textContent).toBe('设计');
+    await screen.findByText('测试项目', { selector: '.dz-project-name' });
+
+    fireEvent.click(viewTab('对话'));
+    expect(document.querySelector('.chat-main')).toBe(chat);
+    expect(chat.hasAttribute('data-view-hidden')).toBe(false);
+    expect(composer().value).toBe('帮我写个登录页');
+    // 设计视图也保持挂载
+    expect(document.querySelector('.design-main')).toBe(designMain);
+    expect(designMain.hasAttribute('data-view-hidden')).toBe(true);
+
+    // 画布：改名（未保存）→ 设计 → 画布
+    fireEvent.click(viewTab('画布'));
+    const name = document.querySelector('.wf-name') as HTMLInputElement;
+    fireEvent.change(name, { target: { value: '改过的工作流' } });
+    expect(screen.getByText('未保存')).toBeTruthy();
+    const canvas = document.querySelector('.canvas')!;
+    fireEvent.click(viewTab('设计'));
+    expect(canvas.hasAttribute('data-view-hidden')).toBe(true);
+    fireEvent.click(viewTab('画布'));
+    expect(document.querySelector('.canvas')).toBe(canvas);
+    expect((document.querySelector('.wf-name') as HTMLInputElement).value).toBe('改过的工作流');
+    expect(screen.getByText('未保存')).toBeTruthy();
+  });
+
+  it('设计：重启后恢复为「设计」视图，打开最近的设计项目', async () => {
+    localStorage.setItem('mainView', '"design"');
+    await renderApp();
+    expect(document.querySelector('.design-main')).not.toBeNull();
+    await waitFor(() => expect(document.querySelector('.dz-project.is-active')).not.toBeNull());
+  });
+
+  it('设计：进入设计视图时隐藏对话历史栏，左侧按钮改为折叠设计项目栏；切回对话恢复原样', async () => {
+    await renderApp();
+    const history = (): Element | null => document.querySelector('aside.sidebar');
+    expect(history()).not.toBeNull();
+    expect(screen.getByRole('button', { name: '收起侧边栏' })).toBeTruthy();
+
+    fireEvent.click(viewTab('设计'));
+    expect(history()).toBeNull(); // 不再有「新对话 / 搜索历史」那条栏
+    expect(screen.queryByRole('button', { name: '新对话' })).toBeNull();
+    expect(document.querySelector('.app')!.classList.contains('left-collapsed')).toBe(true);
+    const side = (): Element | null => document.querySelector('.dz-side');
+    expect(side()).not.toBeNull();
+    // 设置 · 更新 · 回收站入口移到设计项目栏底部
+    expect(side()!.querySelector('.sidebar-foot')).not.toBeNull();
+    expect(within(side() as HTMLElement).getByRole('button', { name: '设置' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /收起侧边栏|展开侧边栏/ })).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: '收起设计项目栏' }));
+    expect(side()).toBeNull();
+    expect(JSON.parse(localStorage.getItem('designSideCollapsed')!)).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: '展开设计项目栏' }));
+    expect(side()).not.toBeNull();
+    // 对话历史栏的折叠状态不受影响
+    expect(localStorage.getItem('leftCollapsed')).toBeNull();
+
+    fireEvent.click(viewTab('对话'));
+    expect(history()).not.toBeNull();
+    expect(document.querySelector('.app')!.classList.contains('left-collapsed')).toBe(false);
+    expect(screen.getByRole('button', { name: '收起侧边栏' })).toBeTruthy();
+    // 设计视图隐藏后不再重复渲染底栏入口
+    expect(document.querySelectorAll('.sidebar-foot')).toHaveLength(1);
+  });
+
+  it('设计：在设计视图里打开设置，不会冒出对话历史栏；关闭后回到设计', async () => {
+    await renderApp();
+    fireEvent.click(viewTab('设计'));
+    fireEvent.click(within(document.querySelector('.dz-side') as HTMLElement).getByRole('button', { name: '设置' }));
+    expect(document.querySelector('.settings-main')).not.toBeNull();
+    expect(document.querySelector('aside.sidebar')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /关闭设置（Esc）/ }));
+    expect(document.querySelector('.design-main')!.hasAttribute('data-view-hidden')).toBe(false);
+    expect(document.querySelector('aside.sidebar')).toBeNull();
   });
 });

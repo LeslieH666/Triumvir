@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
+import type { DesignProgress } from '@shared/design/types';
 import type {
   AvailabilityMap,
   ContextEntry,
@@ -19,6 +20,20 @@ const on =
   };
 
 const api: HubApi = {
+  design: {
+    list: () => ipcRenderer.invoke('design:list'),
+    create: (name) => ipcRenderer.invoke('design:create', name),
+    open: (id) => ipcRenderer.invoke('design:open', id),
+    save: (id, baseRev, patch) => ipcRenderer.invoke('design:save', id, baseRev, patch),
+    remove: (id) => ipcRenderer.invoke('design:remove', id),
+    estimate: (id, op) => ipcRenderer.invoke('design:estimate', id, op),
+    generate: (id, op, baseRev) => ipcRenderer.invoke('design:generate', id, op, baseRev),
+    cancel: (taskId) => ipcRenderer.invoke('design:cancel', taskId),
+    onProgress: on<DesignProgress>('design:progress'),
+    importAsset: (id, filePath) => ipcRenderer.invoke('design:importAsset', id, filePath),
+    assetUrl: (id, assetId) => ipcRenderer.invoke('design:assetUrl', id, assetId),
+    exportCard: (id, cardId, format) => ipcRenderer.invoke('design:exportCard', id, cardId, format),
+  },
   platform: process.platform,
   agentsHealth: () => ipcRenderer.invoke('agents:health'),
   agentIcons: () => ipcRenderer.invoke('agents:icons'),

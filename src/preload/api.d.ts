@@ -5,6 +5,7 @@ export type HubPlatform =
   | 'aix' | 'android' | 'darwin' | 'freebsd' | 'haiku' | 'linux' | 'openbsd' | 'sunos' | 'win32' | 'cygwin' | 'netbsd';
 
 export interface HubApi {
+  design: DesignApi;
   /** 当前操作系统（process.platform），同步只读 */
   readonly platform: HubPlatform;
   agentsHealth(): Promise<AgentHealth[]>;
@@ -144,3 +145,4 @@ declare global {
     hub: HubApi;
   }
 }
+import type { DesignApi } from '../shared/design/types';

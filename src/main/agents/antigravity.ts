@@ -25,6 +25,14 @@ const PROMPT_ARG_LIMIT = 24000;
 const DISCOVERY_TIMEOUT = 'Antigravity 语言服务探测超时，请稍后重试';
 const OFFLINE = '未检测到正在运行的 Antigravity，请先打开 Antigravity 后重试';
 
+export function antigravityTextModel(
+  model: string | undefined, prompt: string, platform = process.platform,
+): string | undefined {
+  // Windows 的 agentapi 通过 argv 收取提示词。超长时改走默认模型的 JSON RPC。
+  if (platform === 'win32' && JSON.stringify(prompt).length > PROMPT_ARG_LIMIT) return undefined;
+  return model;
+}
+
 export interface Endpoint {
   address: string; // host:port，无 scheme
   csrfToken: string;
@@ -107,6 +115,13 @@ export class AntigravityAdapter implements AgentAdapter {
     const ep = await discover(ctx.signal);
     if ('error' in ep) throw new Error(ep.error);
 
+    if (ctx.textOnly) {
+      const prompt = [ctx.systemPromptAppend, task.prompt].filter(Boolean).join('\n\n');
+      const model = antigravityTextModel(task.model, prompt);
+      yield* this.runConversation({ ...task, model, resumeSessionId: undefined }, ctx, ep, prompt);
+      return;
+    }
+
     // Antigravity 外部创建的对话不属于任何项目：文件需要用绝对路径写入工作目录（已验证可行）
     // Antigravity 不支持按任务动态注入 MCP 配置，因此在非只读任务中附上本任务的已认证 HTTP MCP 地址与调用说明
     const mcpBlock = !task.readOnly && ctx.mcpUrl
@@ -160,7 +175,8 @@ export class AntigravityAdapter implements AgentAdapter {
       }
     } else if (task.model) {
       // ConversationService 的 model 字段取值未确认；指定模型时改用文档明确的 agentapi new-conversation --model
-      const out = await agentapi(['new-conversation', `--model=${task.model}`, '--title=Triumvir task', prompt], ep, ctx.signal);
+      const out = await agentapi(['new-conversation', `--model=${task.model}`, '--title=Triumvir task', prompt], ep, ctx.signal,
+        ctx.textOnly ? task.cwd : undefined);
       conversationId = parseConversationId(out);
       if (!conversationId) throw new Error(`agentapi 未返回会话 ID：${out.slice(0, 300)}`);
     } else {
@@ -206,6 +222,10 @@ export class AntigravityAdapter implements AgentAdapter {
       await sleep(POLL_MS, undefined, { signal: ctx.signal });
       // 读取新完成的步骤：回复作为文本、其余步骤作为工具调用展示
       const steps = await stepsOf(ep, conversationId, ctx.signal);
+      if (ctx.textOnly && steps.slice(seenSteps).some(designToolStep)) {
+        yield { kind: 'tool', name: 'Antigravity' };
+        return;
+      }
       for (; seenSteps < steps.length; seenSteps++) {
         const st = steps[seenSteps];
         if (st.status !== 'CORTEX_STEP_STATUS_DONE') break;
@@ -264,7 +284,12 @@ export class AntigravityAdapter implements AgentAdapter {
         // 见过运行态后回到空闲 = 完成；若一直没捕捉到运行态（任务极快），连续空闲 2 次也视为完成
         if (sawRunning || idlePolls >= 2) {
           // 再读一次，避免漏掉最后一步
-          for (const st of (await stepsOf(ep, conversationId, ctx.signal)).slice(seenSteps)) {
+          const finalSteps = (await stepsOf(ep, conversationId, ctx.signal)).slice(seenSteps);
+          if (ctx.textOnly && finalSteps.some(designToolStep)) {
+            yield { kind: 'tool', name: 'Antigravity' };
+            return;
+          }
+          for (const st of finalSteps) {
             const reply = (st.plannerResponse?.modifiedResponse || st.plannerResponse?.response || '').trim();
             if (st.type === 'CORTEX_STEP_TYPE_PLANNER_RESPONSE' && reply) {
               lastReply = reply;
@@ -311,6 +336,10 @@ interface Step {
   requestedInteraction?: {
     permission?: { resource?: { action?: string; target?: string }; actionDescription?: string };
   };
+}
+
+function designToolStep(step: Step): boolean {
+  return Boolean(step.metadata?.toolCall || step.plannerResponse?.toolCalls?.length || step.requestedInteraction?.permission);
 }
 
 /** 对话的步骤（即完整记录）：LanguageServerService/GetCascadeTrajectorySteps */
@@ -530,10 +559,11 @@ function agentapiExecutable(): string {
   return candidates.find((path) => existsSync(path)) ?? candidates[0];
 }
 
-async function agentapi(args: string[], ep: Endpoint, signal: AbortSignal): Promise<string> {
+async function agentapi(args: string[], ep: Endpoint, signal: AbortSignal, cwd?: string): Promise<string> {
   try {
     const { stdout } = await execFileP(agentapiExecutable(), IS_WINDOWS ? ['agentapi', ...args] : args, {
       signal,
+      cwd,
       windowsHide: true,
       maxBuffer: 10 * 1024 * 1024,
       env: { ...process.env, ANTIGRAVITY_LS_ADDRESS: ep.address, ANTIGRAVITY_CSRF_TOKEN: ep.csrfToken },
