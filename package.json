@@ -1,7 +1,7 @@
 {
   "name": "agent-hub",
   "productName": "Triumvir",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "description": "Triumvir · macOS 多 Agent 协同平台：Claude 总负责，Codex 与 Gemini（Antigravity）协作，共享上下文，画布编排工作流",
   "license": "MIT",
