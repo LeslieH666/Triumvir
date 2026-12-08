@@ -7,7 +7,7 @@
 import type { AgentId } from '../types';
 
 export const DESIGN_SPEC_VERSION = 1 as const;
-export const DESIGN_PROJECT_SCHEMA_VERSION = 1 as const;
+export const DESIGN_PROJECT_SCHEMA_VERSION = 2 as const;
 
 // ───────────────────────── 设计规格 ─────────────────────────
 
@@ -136,8 +136,25 @@ export interface DesignEstimate {
   outputTokens: number;
   /** 订阅通道：可读提示，如「约占 5 小时窗口 1%」；无法估算时为 undefined */
   quotaHint?: string;
-  /** API 通道：美元 */
+  /** API 通道：本条路线的预估美元费用 */
   costUsd?: number;
+  /** 同一次 estimate 的所有 API 路线共用一份报价凭据 */
+  confirmation?: { token: string; expiresAt: number };
+}
+
+export type ImageApiProvider = 'openai' | 'google';
+
+export interface ImageApiConfig {
+  provider: ImageApiProvider;
+  model: string;
+  hasApiKey: boolean;
+}
+
+export interface ImageApiConfigInput {
+  provider: ImageApiProvider;
+  model: string;
+  /** 省略保留原密钥，null 删除密钥；读接口只返回 hasApiKey */
+  apiKey?: string | null;
 }
 
 // ───────────────────────── 项目与画布 ─────────────────────────
@@ -159,7 +176,7 @@ export interface Annotation {
   resolved?: boolean;
 }
 
-export type CardKind = 'candidate' | 'reference' | 'component' | 'group';
+export type CardKind = 'candidate' | 'reference' | 'component' | 'group' | 'image';
 
 export interface CardBase {
   id: string;
@@ -199,7 +216,48 @@ export interface GroupCard extends CardBase {
   label: string;
 }
 
-export type DesignCard = CandidateCard | ReferenceCard | ComponentCard | GroupCard;
+/** 图片规格与局部重绘区域以构图左上角为原点，单位为像素 */
+export interface ImageRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export type ImageBlendMode = 'normal' | 'multiply' | 'screen' | 'overlay' | 'darken' | 'lighten';
+
+export interface ImageLayerBase extends ImageRect {
+  id: string;
+  opacity: number; // 0–1
+  blendMode: ImageBlendMode;
+}
+
+export type ImageLayer =
+  | (ImageLayerBase & { kind: 'ai'; prompt: string; referenceAssetIds: string[]; resultAssetId?: string })
+  | (ImageLayerBase & { kind: 'svg'; svg: string })
+  | (ImageLayerBase & {
+      kind: 'text'; text: string; fontFamily: string; fontSize: number; fontWeight?: number;
+      color: Hex; align?: 'left' | 'center' | 'right';
+    })
+  | (ImageLayerBase & { kind: 'image'; assetId: string });
+
+export interface ImageComposition {
+  width: number;
+  height: number;
+  background?: Hex; // 省略时透明
+  layers: ImageLayer[]; // 从底到顶
+}
+
+export interface ImageCard extends CardBase {
+  kind: 'image';
+  name: string;
+  composition: ImageComposition;
+  route?: DesignRoute;
+  origin: 'diverge' | 'redo-layer' | 'inpaint' | 'local';
+}
+
+// P3 的 video 卡片在此扩展判别联合。
+export type DesignCard = CandidateCard | ReferenceCard | ComponentCard | GroupCard | ImageCard;
 
 /** 派生关系：from 是父卡片 */
 export interface DesignEdge {
@@ -216,7 +274,7 @@ export interface AssetRef {
 }
 
 export interface DesignProject {
-  schemaVersion: typeof DESIGN_PROJECT_SCHEMA_VERSION;
+  schemaVersion: 1 | typeof DESIGN_PROJECT_SCHEMA_VERSION; // 兼容 P1 调用方，主进程统一返回当前版本
   id: string;
   name: string;
   rev: number; // 每次保存 +1，用于乐观锁
@@ -247,7 +305,7 @@ export interface DesignError {
 
 export type DesignResult<T> = { ok: true; value: T } | { ok: false; error: DesignError };
 
-export type DesignOp =
+export type UiDesignOp =
   | { kind: 'brief'; text: string } // 整理简报 + 生成模拟数据（一次调用）
   | { kind: 'diverge'; routes: DesignRoute[]; pageIds?: string[] } // 每个 route 出一个方向
   | {
@@ -260,14 +318,35 @@ export type DesignOp =
     }
   | { kind: 'expand'; parentCardId: string; pageId: string; route: DesignRoute }; // 补全其他页面
 
+export type ImageFusionMode = 'ai-background' | 'sketch-to-image' | 'ai-assets';
+
+export type ImageDirection =
+  | { route: DesignRoute; mode: 'svg-only' | Exclude<ImageFusionMode, 'sketch-to-image'> }
+  | { route: DesignRoute; mode: 'sketch-to-image'; sketchSvg: string };
+
+export type ImageDesignOp =
+  | {
+      kind: 'image-diverge'; prompt: string; size: Pick<ImageRect, 'width' | 'height'>;
+      directions: ImageDirection[]; referenceAssetIds?: string[];
+    }
+  | { kind: 'image-redo-layer'; parentCardId: string; layerId: string; description: string; route: DesignRoute }
+  | {
+      kind: 'image-inpaint'; parentCardId: string; layerId: string;
+      region: ImageRect; description: string; route: DesignRoute;
+    };
+
+export type DesignOp = UiDesignOp | ImageDesignOp;
+
 export type DesignProgress =
   | { taskId: string; projectId: string; type: 'started'; route: DesignRoute }
   | { taskId: string; projectId: string; type: 'brief'; brief: DesignBrief; rev: number }
   | { taskId: string; projectId: string; type: 'card'; card: CandidateCard; edge?: DesignEdge; rev: number }
+  | { taskId: string; projectId: string; type: 'image-card'; card: ImageCard; edge?: DesignEdge; assets: AssetRef[]; rev: number }
   | { taskId: string; projectId: string; type: 'error'; route?: DesignRoute; error: DesignError }
   | { taskId: string; projectId: string; type: 'done' };
 
-export type ExportFormat = 'html' | 'react';
+export type UiExportFormat = 'html' | 'react';
+export type ExportFormat = UiExportFormat | 'png' | 'svg';
 
 export interface DesignApi {
   list(): Promise<DesignResult<DesignProjectSummary[]>>;
@@ -278,13 +357,17 @@ export interface DesignApi {
   remove(id: string): Promise<DesignResult<true>>;
   estimate(id: string, op: DesignOp): Promise<DesignResult<DesignEstimate[]>>;
   /** 结果通过 onProgress 推送；后端已把卡片写入项目并 bump rev */
-  generate(id: string, op: DesignOp, baseRev: number): Promise<DesignResult<{ taskId: string }>>;
+  generate(id: string, op: DesignOp, baseRev: number, confirmedToken?: string): Promise<DesignResult<{ taskId: string }>>;
   cancel(taskId: string): Promise<DesignResult<true>>;
   onProgress(cb: (p: DesignProgress) => void): () => void;
   /** filePath 来自拖入的本地文件（renderer 用 webUtils.getPathForFile 取得） */
   importAsset(id: string, filePath: string): Promise<DesignResult<AssetRef>>;
+  /** 已注册到项目的资产，生成和导入共用同一库 */
+  listAssets(id: string): Promise<DesignResult<AssetRef[]>>;
   /** 资产的可显示 URL（data: 或自定义协议） */
   assetUrl(id: string, assetId: string): Promise<DesignResult<string>>;
+  listImageApiConfigs(): Promise<DesignResult<ImageApiConfig[]>>;
+  setImageApiConfig(input: ImageApiConfigInput): Promise<DesignResult<ImageApiConfig>>;
   /** 主进程弹窗选目录后导出 */
   exportCard(id: string, cardId: string, format: ExportFormat): Promise<DesignResult<{ dir: string; files: string[] } | null>>;
 }

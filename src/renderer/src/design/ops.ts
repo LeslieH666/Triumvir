@@ -24,9 +24,21 @@ export const CARD_W = 520;
 export const PREVIEW_W = 1280;
 export const PREVIEW_H = 800;
 export const CARD_HEAD_H = 36;
-export const cardWidth = (c: DesignCard): number => c.w ?? (c.kind === 'reference' ? 280 : c.kind === 'component' ? 360 : c.kind === 'group' ? 800 : CARD_W);
+/** 图片卡片默认宽度（构图按比例缩放进去） */
+export const IMAGE_CARD_W = 420;
+export const cardWidth = (c: DesignCard): number =>
+  c.w ?? (c.kind === 'reference' ? 280 : c.kind === 'component' ? 360 : c.kind === 'group' ? 800 : c.kind === 'image' ? IMAGE_CARD_W : CARD_W);
 export const cardHeight = (c: DesignCard): number =>
-  c.h ?? (c.kind === 'candidate' ? CARD_HEAD_H + Math.round((PREVIEW_H * cardWidth(c)) / PREVIEW_W) : c.kind === 'group' ? 520 : c.kind === 'component' ? 216 : 220);
+  c.h ??
+  (c.kind === 'candidate'
+    ? CARD_HEAD_H + Math.round((PREVIEW_H * cardWidth(c)) / PREVIEW_W)
+    : c.kind === 'image'
+      ? CARD_HEAD_H + Math.round((c.composition.height * cardWidth(c)) / Math.max(1, c.composition.width))
+      : c.kind === 'group'
+        ? 520
+        : c.kind === 'component'
+          ? 216
+          : 220);
 
 export const newId = (prefix: string): string => `${prefix}-${crypto.randomUUID().slice(0, 8)}`;
 

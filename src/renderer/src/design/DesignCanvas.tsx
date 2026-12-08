@@ -20,7 +20,9 @@ import {
 } from '@xyflow/react';
 import type { DesignCard, DesignProject, Patch } from '@shared/design/types';
 import { useDesignCtx } from './context';
-import { commit, flush, setDesignError } from './designStore';
+import { commit, flush, knownAssets, loadLibrary, setDesignError } from './designStore';
+import { hasAssetDrag, readAssetDrag } from './assetDrag';
+import { ImageCardNode } from './cards/ImageCard';
 import { designApi } from './api';
 import { addReferencePatch, cardHeight, cardWidth, moveCardPatch } from './ops';
 import { CandidateCardNode } from './cards/CandidateCard';
@@ -33,9 +35,13 @@ const nodeTypes: NodeTypes = {
   reference: RefImageCardNode,
   component: ComponentCardNode,
   group: GroupNode,
+  image: ImageCardNode,
 } as NodeTypes;
 
 type CardNode = Node<{ card: DesignCard }>;
+
+/** 适应视图：单张卡片也不放大超过 100%，四周留出空间（底部有生成操作坞） */
+export const FIT_VIEW = { padding: 0.18, maxZoom: 1 } as const;
 
 const IMAGE = /^image\/(png|jpe?g|gif|webp)$/;
 
@@ -94,6 +100,18 @@ function Inner(): React.JSX.Element {
   // 项目变化（本地补丁、生成结果、撤销）后重建节点
   useEffect(() => setNodes(buildNodes(project, selectedId)), [project, selectedId, setNodes]);
 
+  // 空画布出现第一批卡片（首次生成、拖入参考图）时自动适配视口；切换项目时重新计数
+  const cardCount = project.cards.length;
+  const prevCount = useRef<{ id: string; n: number }>({ id: project.id, n: cardCount });
+  useEffect(() => {
+    const prev = prevCount.current;
+    prevCount.current = { id: project.id, n: cardCount };
+    if (prev.id !== project.id || prev.n > 0 || cardCount === 0) return;
+    // 等 xyflow 量出新节点尺寸后再适配
+    const t = setTimeout(() => void rf.fitView({ ...FIT_VIEW, duration: 200 }), 60);
+    return () => clearTimeout(t);
+  }, [cardCount, project.id, rf]);
+
   const onDragStop = useCallback((_: unknown, _node: CardNode, dragged: CardNode[]) => {
     const p = projectRef.current;
     const patch: Patch = [];
@@ -117,10 +135,18 @@ function Inner(): React.JSX.Element {
 
   const onDrop = useCallback(
     async (e: React.DragEvent) => {
+      const at = rf.screenToFlowPosition({ x: e.clientX, y: e.clientY });
+      // 资产库拖到空白处：复用资产生成参考图卡片（不重新导入）
+      if (hasAssetDrag(e)) {
+        e.preventDefault();
+        const asset = readAssetDrag(e, knownAssets());
+        if (!asset) return setDesignError('只能拖入本项目资产库里的图片');
+        commit(addReferencePatch(projectRef.current, asset, at.x, at.y).patch, '添加参考图');
+        return;
+      }
       const files = [...e.dataTransfer.files].filter((f) => IMAGE.test(f.type));
       if (!files.length) return;
       e.preventDefault();
-      const at = rf.screenToFlowPosition({ x: e.clientX, y: e.clientY });
       for (const [i, f] of files.entries()) {
         const path = window.hub.pathForFile(f);
         if (!path) continue;
@@ -134,6 +160,7 @@ function Inner(): React.JSX.Element {
       }
       // 资产要先写进项目，assetUrl 才能读到
       await flush();
+      void loadLibrary();
     },
     [rf],
   );
@@ -142,7 +169,7 @@ function Inner(): React.JSX.Element {
     <div
       className="dz-flow"
       onDragOver={(e) => {
-        if ([...e.dataTransfer.items].some((i) => i.kind === 'file')) e.preventDefault();
+        if (hasAssetDrag(e) || [...e.dataTransfer.items].some((i) => i.kind === 'file')) e.preventDefault();
       }}
       onDrop={(e) => void onDrop(e)}
     >
@@ -163,11 +190,11 @@ function Inner(): React.JSX.Element {
         minZoom={0.1}
         maxZoom={2}
         fitView
-        fitViewOptions={{ padding: 0.15, maxZoom: 1 }}
+        fitViewOptions={FIT_VIEW}
         proOptions={{ hideAttribution: true }}
       >
         <Background gap={24} size={1.2} />
-        <Controls position="bottom-left" showInteractive={false} />
+        <Controls position="bottom-left" showInteractive={false} fitViewOptions={FIT_VIEW} />
         {project.cards.length > 0 && (
           <MiniMap position="top-right" pannable zoomable style={{ width: 160, height: 100 }} nodeBorderRadius={6} />
         )}
@@ -175,7 +202,7 @@ function Inner(): React.JSX.Element {
       {project.cards.length === 0 && (
         <div className="dz-empty">
           <div className="dz-empty-title">画布还是空的</div>
-          <div className="muted small">先在左侧整理简报，再用底部「发散」让各家出方向；也可以直接拖入参考图。</div>
+          <div className="muted small">界面设计请先在左侧整理简报再「发散」；图片设计可直接切到底部「图片」输入需求，也可拖入参考图。</div>
         </div>
       )}
     </div>

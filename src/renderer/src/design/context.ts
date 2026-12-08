@@ -1,7 +1,7 @@
 import { createContext, useContext } from 'react';
 import { AGENT_LABELS } from '@shared/types';
-import type { DesignProject, DesignRoute } from '@shared/design/types';
-import type { PickRect } from './previewMessages';
+import type { DesignProject, DesignRoute, ImageRect } from '@shared/design/types';
+import type { ImageTool, PickRect } from './previewMessages';
 
 /** 点选的区块：收敛（refine）和批注的目标 */
 export interface DesignTarget {
@@ -12,12 +12,35 @@ export interface DesignTarget {
   open?: boolean;
 }
 
+/** 图片卡片里选中的图层与局部重绘区域（构图像素） */
+export interface ImageTarget {
+  cardId: string;
+  layerId: string | null;
+  region?: ImageRect | null;
+}
+
+export type GenMedia = 'ui' | 'image';
+export type ImageGenMode = 'diverge' | 'redo' | 'inpaint';
+
+/** 生成操作坞的媒介与图片模式：图层面板的「重做」「局部重绘」入口会切换它 */
+export interface GenState {
+  media: GenMedia;
+  imageMode: ImageGenMode;
+}
+
 export interface DesignCtxValue {
   project: DesignProject;
   selectedId: string | null;
   select(id: string | null): void;
   target: DesignTarget | null;
   setTarget(t: DesignTarget | null): void;
+  imageTarget: ImageTarget | null;
+  setImageTarget(t: ImageTarget | null): void;
+  /** 图片卡片预览上的交互工具 */
+  imageTool: ImageTool;
+  setImageTool(t: ImageTool): void;
+  gen: GenState;
+  setGen(g: Partial<GenState>): void;
 }
 
 export const DesignCtx = createContext<DesignCtxValue | null>(null);

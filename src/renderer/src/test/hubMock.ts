@@ -78,7 +78,11 @@ export function createDesignMock(project: DesignProject = emptyDesignProject(), 
       return () => listeners.delete(cb);
     }),
     importAsset: vi.fn(async () => ok({ id: 'a1', file: 'assets/a1.png', mime: 'image/png' })),
+    listAssets: vi.fn(async () => ok(structuredClone(current.assets))),
     assetUrl: vi.fn(async () => ok('data:image/png;base64,')),
+    listImageApiConfigs: vi.fn(async () => ok([])),
+    setImageApiConfig: vi.fn(async (input: { provider: 'openai' | 'google'; model: string; apiKey?: string | null }) =>
+      ok({ provider: input.provider, model: input.model, hasApiKey: typeof input.apiKey === 'string' })),
     exportCard: vi.fn(async () => ok(null)),
     ...overrides,
     emit: (p: DesignProgress) => listeners.forEach((l) => l(p)),

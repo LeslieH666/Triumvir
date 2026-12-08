@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { sampleSpec } from '@shared/design/test-fixture';
-import type { CandidateCard, DesignOp, DesignProgress, DesignRoute } from '@shared/design/types';
+import type { CandidateCard, UiDesignOp, DesignProgress, DesignRoute } from '@shared/design/types';
 import type { AgentId, TaskSpec } from '@shared/types';
 import * as antigravity from '../agents/antigravity';
 import type { AgentAdapter, RunContext } from '../agents/types';
@@ -39,7 +39,7 @@ function adapter(id: AgentId, run: (task: TaskSpec, ctx: RunContext) => string |
   };
 }
 
-function collect(generator: DesignGenerator, id: string, op: DesignOp, rev: number): Promise<DesignProgress[]> {
+function collect(generator: DesignGenerator, id: string, op: UiDesignOp, rev: number): Promise<DesignProgress[]> {
   return new Promise((resolve, reject) => {
     const events: DesignProgress[] = [];
     generator.generate(id, op, rev, (event) => {
@@ -150,7 +150,7 @@ it('取消停止提交，旧 rev 与 API 专用路由返回结构化错误', asy
   const generator = new DesignGenerator(store, dir, { claude: wait, codex: wait, antigravity: wait });
   const brief = { kind: 'brief', text: '项目说明' } as const;
   await expect(generator.generate(project.id, brief, 5, () => {})).rejects.toMatchObject({ code: 'CONFLICT' });
-  const api: DesignOp = { kind: 'diverge', routes: [GEMINI_API] };
+  const api: UiDesignOp = { kind: 'diverge', routes: [GEMINI_API] };
   await expect(generator.estimate(project.id, api)).rejects.toMatchObject({ code: 'NOT_IMPLEMENTED' });
   await expect(generator.generate(project.id, api, 0, () => {})).rejects.toMatchObject({ code: 'NOT_IMPLEMENTED' });
   const events = await new Promise<DesignProgress[]>((resolve, reject) => {

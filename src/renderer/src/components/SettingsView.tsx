@@ -7,12 +7,14 @@ import { LifecyclePanel } from './LifecyclePanel';
 import { ThemePanel } from './ThemeSwitch';
 import { TrashDialog } from './Trash';
 import { UpdatePanel } from './Update';
+import { ImageApiPanel } from '../design/ImageApiPanel';
 
-export type SettingsCategory = 'general' | 'agents' | 'devices' | 'storage' | 'update' | 'about';
+export type SettingsCategory = 'general' | 'agents' | 'imageApi' | 'devices' | 'storage' | 'update' | 'about';
 
 export const SETTINGS_CATEGORIES: { id: SettingsCategory; label: string; icon: IconName }[] = [
   { id: 'general', label: '通用', icon: 'sun' },
   { id: 'agents', label: '成员', icon: 'users' },
+  { id: 'imageApi', label: '图片 API', icon: 'key' },
   { id: 'devices', label: '远程设备', icon: 'server' },
   { id: 'storage', label: '对话与存储', icon: 'archive' },
   { id: 'update', label: '更新', icon: 'rotate' },
@@ -87,6 +89,7 @@ export function SettingsView({
         <div className="settings-body" key={category}>
           {category === 'general' && <ThemePanel />}
           {category === 'agents' && <AgentPanel />}
+          {category === 'imageApi' && <ImageApiPanel />}
           {category === 'devices' && <DevicePanel onAdd={onAddDevice} onConnect={onConnectDevice} onManage={onManageDevices} />}
           {category === 'storage' && <StorageSettings />}
           {category === 'update' && <UpdatePanel />}

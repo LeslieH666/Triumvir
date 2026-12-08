@@ -155,6 +155,75 @@
 .dz-mix-label .small { font-weight: 400; }
 .dz-mix-row select { flex: 1; min-width: 0; }
 
+/* 图片卡片与图层面板 */
+.dz-image-preview { background: var(--bg-sunken); }
+.dz-image-ph { gap: 6px; color: var(--text); }
+.dz-image-ph .dz-placeholder-name { font-size: 22px; }
+/* 拖动资产期间关闭预览 iframe 的指针事件，拖放事件才能落到外层卡片 */
+body[data-dz-asset-drag] .dz-preview iframe { pointer-events: none; }
+.dz-layers { display: flex; flex-direction: column; gap: var(--space-3); }
+.dz-layer-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.dz-layer {
+  display: flex; align-items: center; gap: 6px; padding: 4px 6px; border-radius: var(--radius-sm);
+  border: 1px solid transparent; cursor: pointer; font-size: var(--text-sm);
+}
+.dz-layer:hover { background: var(--bg-hover); }
+.dz-layer.is-selected { background: var(--bg-active); border-color: var(--accent); }
+.dz-layer.is-drop { border-style: dashed; border-color: var(--accent); }
+.dz-layer-kind {
+  flex: none; font-size: var(--text-xs); padding: 0 5px; border-radius: 4px; line-height: 18px;
+  background: var(--bg-sunken); color: var(--text-2);
+}
+.dz-layer-kind.is-ai { color: var(--accent-text); }
+.dz-layer-name { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dz-layer-ops { display: inline-flex; opacity: 0; }
+.dz-layer:hover .dz-layer-ops, .dz-layer.is-selected .dz-layer-ops, .dz-layer:focus-within .dz-layer-ops { opacity: 1; }
+.dz-layer-ops .dz-up svg { transform: rotate(180deg); }
+.dz-layer-props { display: flex; flex-direction: column; gap: 6px; margin-bottom: var(--space-2); }
+.dz-num-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.dz-num { display: flex; align-items: center; gap: 6px; font-size: var(--text-sm); color: var(--text-2); }
+.dz-num span { width: 28px; flex: none; }
+.dz-num input { flex: 1; min-width: 0; height: 26px; padding: 2px 6px; }
+.dz-num input[type='color'] { padding: 2px; cursor: pointer; }
+.dz-row select { flex: 1; min-width: 0; }
+.dz-field { display: flex; flex-direction: column; gap: 4px; font-size: var(--text-sm); }
+.dz-field textarea { resize: vertical; min-height: 56px; font: inherit; }
+.dz-layer-prompt { margin: 0; line-height: 1.5; word-break: break-word; }
+
+/* 资产库 */
+.dz-asset-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.dz-asset {
+  aspect-ratio: 1; border-radius: var(--radius-sm); overflow: hidden; background: var(--bg-sunken);
+  border: 1px solid var(--border); display: flex; align-items: center; justify-content: center; cursor: grab;
+}
+.dz-asset:hover { border-color: var(--accent); }
+.dz-asset img { width: 100%; height: 100%; object-fit: cover; display: block; }
+
+/* 图片模式的操作坞 */
+.dz-fusion { gap: 8px; }
+.dz-fusion-item { display: inline-flex; align-items: center; gap: 4px; }
+.dz-fusion-item select, .dz-image-size { width: auto; height: 26px; padding: 1px 6px; font-size: var(--text-sm); }
+.dz-gen-prompt { width: 100%; resize: none; min-height: 32px; max-height: 96px; font: inherit; font-size: var(--text-md); field-sizing: content; }
+.dz-gen-paid { color: var(--warn); font-weight: 600; white-space: nowrap; }
+
+/* 价格确认 */
+.dz-price-intro { margin: 0 0 var(--space-3); line-height: 1.6; }
+.dz-price-notice {
+  margin-bottom: var(--space-2); padding: 6px 10px; border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--warn) 12%, transparent); color: var(--text);
+}
+.dz-price-table { width: 100%; border-collapse: collapse; font-size: var(--text-sm); }
+.dz-price-table th { text-align: left; font-weight: 600; color: var(--text-2); padding: 4px 6px; border-bottom: 1px solid var(--border); }
+.dz-price-table td { padding: 6px; border-bottom: 1px solid var(--border); }
+.dz-price-table .num { text-align: right; font-family: var(--font-mono); white-space: nowrap; }
+.dz-price-table tfoot td { font-weight: 700; border-bottom: 0; }
+.dz-price-model { font-family: var(--font-mono); font-size: var(--text-xs); }
+
 /* Windows：系统字体较宽，侧栏稍宽一些 */
 [data-platform='win32'] .dz-side { width: 272px; }
 @media (max-width: 1280px) { .dz-side { width: 232px; } }
+
+/* 设置 → 图片 API */
+.dz-api-intro { margin: 0 0 var(--space-2); line-height: 1.6; }
+.dz-api-title { display: inline-flex; align-items: center; gap: 8px; }
+.dz-api-actions { display: flex; gap: 6px; }

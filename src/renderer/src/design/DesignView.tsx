@@ -9,10 +9,24 @@ import { hasModKey } from '../platform';
 import { designApi } from './api';
 import { BriefPanel } from './BriefPanel';
 import { DesignCanvas } from './DesignCanvas';
-import { DesignCtx, ORIGIN_LABELS, routeLabel, type DesignCtxValue, type DesignTarget } from './context';
+import { DesignCtx, ORIGIN_LABELS, routeLabel, type DesignCtxValue, type DesignTarget, type GenState, type ImageTarget } from './context';
+import { AssetLibrary } from './AssetLibrary';
+import { LayerPanel } from './LayerPanel';
+import type { ImageTool } from './previewMessages';
+import {
+  IMAGE_ORIGIN_LABELS,
+  findImage,
+  forkImagePatch,
+  moveLayerPatch,
+  removeLayerPatch,
+  replaceLayerAssetPatch,
+  setLayerPatch,
+  type LayerChanges,
+} from './imageOps';
 import {
   commit,
   createProject,
+  knownAssets,
   loadProjects,
   openProject,
   redo,
@@ -37,6 +51,8 @@ import {
   specPatch,
 } from './ops';
 
+const EXPORT_LABELS: Record<ExportFormat, string> = { html: 'HTML 原型', react: 'React 项目', png: 'PNG 图片', svg: 'SVG 图片' };
+
 const typingIn = (t: EventTarget | null): boolean =>
   t instanceof HTMLElement && (t.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(t.tagName));
 
@@ -57,6 +73,9 @@ export function DesignView({ active = true, sideCollapsed = false, footer }: Pro
   const [target, setTarget] = useState<DesignTarget | null>(null);
   const [mixFor, setMixFor] = useState<string | null>(null);
   const [exported, setExported] = useState<{ dir: string; format: ExportFormat } | null>(null);
+  const [imageTarget, setImageTarget] = useState<ImageTarget | null>(null);
+  const [imageTool, setImageTool] = useState<ImageTool>('pick');
+  const [gen, setGenState] = useState<GenState>({ media: 'ui', imageMode: 'diverge' });
 
   useEffect(() => {
     void loadProjects();
@@ -73,10 +92,25 @@ export function DesignView({ active = true, sideCollapsed = false, footer }: Pro
     if (project) setLastId(project.id);
     setSelectedId(null);
     setTarget(null);
+    setImageTarget(null);
   }, [project?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const selected = project?.cards.find((c) => c.id === selectedId);
   const candidate = findCandidate(project, selectedId);
+  const image = findImage(project, selectedId);
+
+  // 选中图片卡片时操作坞切到「图片」，选中方案卡片时切回「界面」
+  useEffect(() => {
+    if (image) setGenState((g) => (g.media === 'image' ? g : { ...g, media: 'image' }));
+    else if (candidate) setGenState((g) => (g.media === 'ui' ? g : { ...g, media: 'ui' }));
+  }, [image?.id, candidate?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  // 图层被删除（或撤销）后清掉失效的选中
+  useEffect(() => {
+    if (!imageTarget) return;
+    const c = findImage(project, imageTarget.cardId);
+    if (!c) setImageTarget(null);
+    else if (imageTarget.layerId && !c.composition.layers.some((l) => l.id === imageTarget.layerId)) setImageTarget({ cardId: c.id, layerId: null, region: null });
+  }, [project, imageTarget]);
 
   const deleteCard = useCallback(
     (id: string) => {
@@ -119,17 +153,35 @@ export function DesignView({ active = true, sideCollapsed = false, footer }: Pro
             select: (id) => {
               setSelectedId(id);
               setTarget((t) => (t && t.cardId !== id ? null : t));
+              setImageTarget((t) => (t && t.cardId !== id ? null : t));
             },
             target,
             setTarget,
+            imageTarget,
+            setImageTarget,
+            imageTool,
+            setImageTool,
+            gen,
+            setGen: (g) => setGenState((cur) => ({ ...cur, ...g })),
           }
         : null,
-    [project, selectedId, target],
+    [project, selectedId, target, imageTarget, imageTool, gen],
   );
 
+  /** 图层面板的本地修改：生成补丁后 commit，不调用 Agent */
+  const layerCommit = (f: () => Parameters<typeof commit>[0], label: string, mergeKey?: string): void => {
+    try {
+      const patch = f();
+      if (patch.length) commit(patch, label, mergeKey ? { mergeKey } : {});
+    } catch (e) {
+      setDesignError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
   const exportCard = async (format: ExportFormat): Promise<void> => {
-    if (!project || !candidate) return;
-    const r = await designApi().exportCard(project.id, candidate.id, format);
+    const c = candidate ?? image;
+    if (!project || !c) return;
+    const r = await designApi().exportCard(project.id, c.id, format);
     if (!r.ok) return setDesignError(r.error.message);
     if (r.value) setExported({ dir: r.value.dir, format });
   };
@@ -183,6 +235,7 @@ export function DesignView({ active = true, sideCollapsed = false, footer }: Pro
                 <BriefPanel project={project} />
               </Section>
             )}
+            {project && <AssetLibrary />}
           </div>
           {footer}
         </aside>
@@ -225,7 +278,7 @@ export function DesignView({ active = true, sideCollapsed = false, footer }: Pro
             )}
             {exported && (
               <Banner className="dz-banner" tone="ok" onClose={() => setExported(null)}>
-                已导出 {exported.format === 'html' ? 'HTML 原型' : 'React 项目'}：{exported.dir}
+                已导出 {EXPORT_LABELS[exported.format]}：{exported.dir}
                 <Button size="sm" variant="link" onClick={() => void window.hub.openPath(exported.dir, '.').catch(() => undefined)}>
                   打开
                 </Button>
@@ -255,7 +308,9 @@ export function DesignView({ active = true, sideCollapsed = false, footer }: Pro
             <span className="dz-panel-title">
               {selected.kind === 'candidate'
                 ? selected.spec.name
-                : selected.kind === 'group'
+                : selected.kind === 'image'
+                  ? selected.name
+                  : selected.kind === 'group'
                   ? selected.label
                   : selected.kind === 'reference'
                     ? '参考图'
@@ -335,6 +390,57 @@ export function DesignView({ active = true, sideCollapsed = false, footer }: Pro
                   ))
                 )}
               </Section>
+            </>
+          )}
+          {image && (
+            <>
+              <div className="dz-panel-meta">
+                <Pill tone="accent">{IMAGE_ORIGIN_LABELS[image.origin]}</Pill>
+                {image.route && <span className="muted small">{routeLabel(image.route)}</span>}
+              </div>
+              <div className="dz-panel-actions">
+                <Button
+                  size="sm"
+                  variant="soft"
+                  title="复制一张新卡片，后续调整互不影响"
+                  onClick={() => {
+                    const r = forkImagePatch(project, image.id);
+                    if (commit(r.patch, '派生副本')) setSelectedId(r.cardId);
+                  }}
+                >
+                  派生副本
+                </Button>
+                <Button size="sm" variant="ghost" onClick={() => void exportCard('png')}>
+                  导出 PNG
+                </Button>
+                <Button size="sm" variant="ghost" onClick={() => void exportCard('svg')}>
+                  导出 SVG
+                </Button>
+              </div>
+              <LayerPanel
+                card={image}
+                target={imageTarget}
+                tool={imageTool}
+                onTool={setImageTool}
+                onSelectLayer={(layerId) => setImageTarget({ cardId: image.id, layerId, region: null })}
+                onChange={(layerId, changes: LayerChanges, label, mergeKey) =>
+                  layerCommit(() => setLayerPatch(project, image.id, layerId, changes), label, mergeKey ? `${image.id}:${mergeKey}` : undefined)
+                }
+                onMove={(layerId, dir) => layerCommit(() => moveLayerPatch(project, image.id, layerId, dir), '调整图层顺序')}
+                onRemove={(layerId) => layerCommit(() => removeLayerPatch(project, image.id, layerId), '删除图层')}
+                onReplaceAsset={(layerId, asset) => layerCommit(() => replaceLayerAssetPatch(project, image.id, layerId, asset), '替换图层图片')}
+                onRedo={(layerId) => {
+                  setImageTarget({ cardId: image.id, layerId, region: null });
+                  setGenState({ media: 'image', imageMode: 'redo' });
+                }}
+                onInpaint={(layerId) => {
+                  setImageTarget((t) => ({ cardId: image.id, layerId, region: t?.cardId === image.id && t.layerId === layerId ? t.region : null }));
+                  setImageTool('region');
+                  setGenState({ media: 'image', imageMode: 'inpaint' });
+                }}
+                knownAssets={knownAssets}
+                onError={setDesignError}
+              />
             </>
           )}
           <div className="dz-panel-foot">

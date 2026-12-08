@@ -1,18 +1,63 @@
 /**
- * 生成操作坞：选择 Agent 与通道、发散 / 收敛 / 补页、变体数；生成前显示预计消耗，并用徽标标明走哪个通道。
+ * 生成操作坞：媒介（界面 / 图片）、Agent 与通道、发散 / 收敛 / 补页（界面）或发散 / 重做图层 / 局部重绘（图片）；
+ * 生成前显示预计消耗，并用徽标标明走哪个通道。走 API 通道时必须经价格确认弹窗逐次确认（见 PriceConfirm）。
  */
 import { useEffect, useMemo, useState } from 'react';
 import { AGENT_LABELS, type AgentId } from '@shared/types';
-import type { CandidateCard, DesignChannel, DesignEstimate, DesignOp, DesignProject, DesignRoute } from '@shared/design/types';
+import type {
+  CandidateCard,
+  DesignChannel,
+  DesignEstimate,
+  DesignOp,
+  DesignProject,
+  DesignRoute,
+  ImageCard,
+  ImageDirection,
+  ImageFusionMode,
+} from '@shared/design/types';
 import { Button, Pill, RoundButton, Segmented, usePersisted } from '../ui';
 import { AgentAvatar } from '../components/AgentAvatar';
 import { isReady, useLocalAvailability } from '../availabilityStore';
 import { designApi } from './api';
-import { routeLabel, type DesignTarget } from './context';
-import { cancelTask, generate, useDesign } from './designStore';
+import { useAssetUrls } from './assets';
+import { routeLabel, useDesignCtx, type DesignTarget, type GenMedia, type ImageGenMode, type ImageTarget } from './context';
+import { cancelTask, useDesign } from './designStore';
+import { compositionAssetIds, layerLabel } from './imageOps';
 import { blockLabel } from './ops';
+import { isPaid, totalUsd, usd, useGenerateWithPrice } from './PriceConfirm';
+import { exportViaRuntime } from './runtimeExport';
 
 export type GenMode = 'diverge' | 'refine' | 'expand';
+
+/** 图片发散的方向模板 */
+export type DirectionMode = ImageDirection['mode'];
+
+export const DIRECTION_LABELS: Record<DirectionMode, { label: string; hint: string }> = {
+  'svg-only': { label: '纯代码', hint: '整张图都用 SVG 代码绘制，不调用生图' },
+  'ai-background': { label: 'AI 底图 + 代码叠加', hint: 'AI 生成底图，文字、Logo、图表由代码叠加' },
+  'sketch-to-image': { label: '草图精绘', hint: '把选中图片卡片的合成结果作为草图参考，交给 AI 精绘' },
+  'ai-assets': { label: 'AI 素材 + 代码排版', hint: 'AI 生成独立素材，再由代码组装排版' },
+};
+
+/** Claude 没有生图通道，只出纯代码方案 */
+export const directionOptions = (a: AgentId): DirectionMode[] =>
+  a === 'claude' ? ['svg-only'] : ['ai-background', 'sketch-to-image', 'ai-assets', 'svg-only'];
+
+export const DEFAULT_DIRECTIONS: Record<AgentId, DirectionMode> = { claude: 'svg-only', codex: 'ai-background', antigravity: 'ai-background' };
+
+export const IMAGE_SIZES = ['1024x1024', '1536x1024', '1024x1536', '1920x1080', '1080x1920'] as const;
+export type ImageSize = (typeof IMAGE_SIZES)[number];
+const isSize = (v: unknown): v is ImageSize => IMAGE_SIZES.includes(v as ImageSize);
+/** 融合模式持久化为 ['codex:ai-background', …]（usePersisted 只支持字符串数组） */
+const encodeDirections = (d: Record<AgentId, DirectionMode>): string[] => AGENTS.map((a) => `${a}:${d[a]}`);
+function decodeDirections(list: string[]): Record<AgentId, DirectionMode> {
+  const out = { ...DEFAULT_DIRECTIONS };
+  for (const item of list) {
+    const [a, m] = item.split(':') as [AgentId, DirectionMode];
+    if (AGENTS.includes(a) && directionOptions(a).includes(m)) out[a] = m;
+  }
+  return out;
+}
 
 const AGENTS: AgentId[] = ['claude', 'codex', 'antigravity'];
 const PROVIDER: Record<AgentId, DesignRoute['provider']> = { claude: 'anthropic', codex: 'openai', antigravity: 'google' };
@@ -59,12 +104,90 @@ export function buildOp(
   return { op: { kind: 'expand', parentCardId: card.id, pageId, route: routes[0] } };
 }
 
+export interface ImageOpInput {
+  mode: ImageGenMode;
+  routes: DesignRoute[];
+  directions: Record<AgentId, DirectionMode>;
+  prompt: string;
+  size: ImageSize;
+  /** 当前选中的图片卡片（重做 / 重绘的目标，草图精绘的草图来源） */
+  image?: ImageCard;
+  imageTarget: ImageTarget | null;
+  /** 选中图片卡片的合成 SVG（草图精绘用）；尚未取得时为 undefined */
+  sketchSvg?: string;
+  /** 参考图（选中的参考图卡片） */
+  referenceAssetIds?: string[];
+}
+
+/** 图片模式：根据界面选择组装生成操作；条件不满足时返回原因 */
+export function buildImageOp(i: ImageOpInput): { op: DesignOp } | { reason: string } {
+  if (!i.routes.length) return { reason: '至少选择一个 Agent' };
+  const text = i.prompt.trim();
+  if (i.mode === 'diverge') {
+    if (!text) return { reason: '先写下图片需求' };
+    const directions: ImageDirection[] = [];
+    for (const route of i.routes) {
+      const mode = directionOptions(route.agent).includes(i.directions[route.agent]) ? i.directions[route.agent] : DEFAULT_DIRECTIONS[route.agent];
+      if (mode === 'sketch-to-image') {
+        if (!i.image) return { reason: '草图精绘需要先选中一张图片卡片作为草图' };
+        if (!i.sketchSvg) return { reason: '正在准备草图…' };
+        directions.push({ route, mode, sketchSvg: i.sketchSvg });
+      } else directions.push({ route, mode: mode as Exclude<ImageFusionMode, 'sketch-to-image'> | 'svg-only' });
+    }
+    const [w, h] = i.size.split('x').map(Number);
+    return {
+      op: {
+        kind: 'image-diverge',
+        prompt: text,
+        size: { width: w, height: h },
+        directions,
+        ...(i.referenceAssetIds?.length ? { referenceAssetIds: i.referenceAssetIds } : {}),
+      },
+    };
+  }
+  if (!i.image) return { reason: '先选中一张图片卡片' };
+  const t = i.imageTarget?.cardId === i.image.id ? i.imageTarget : null;
+  const layer = t?.layerId ? i.image.composition.layers.find((l) => l.id === t.layerId) : undefined;
+  if (!layer) return { reason: '先在图层面板或预览里选中一个图层' };
+  if (i.mode === 'inpaint' && !t?.region) return { reason: '在预览上框选要重绘的区域' };
+  if (!text) return { reason: i.mode === 'redo' ? '描述要怎么重做这个图层' : '描述这块区域要怎么改' };
+  const route = i.routes[0];
+  if (i.mode === 'redo') return { op: { kind: 'image-redo-layer', parentCardId: i.image.id, layerId: layer.id, description: text, route } };
+  return { op: { kind: 'image-inpaint', parentCardId: i.image.id, layerId: layer.id, region: t!.region!, description: text, route } };
+}
+
+/** 选中图片卡片的合成 SVG（草图精绘用），由沙箱运行时导出 */
+function useSketchSvg(project: DesignProject, image: ImageCard | undefined, needed: boolean): string | undefined {
+  const ids = useMemo(() => (image ? compositionAssetIds(image) : []), [image]);
+  const assets = useAssetUrls(project.id, ids, project.rev);
+  const [svg, setSvg] = useState<{ comp: ImageCard['composition']; svg: string } | null>(null);
+  useEffect(() => {
+    if (!needed || !image) return;
+    let alive = true;
+    exportViaRuntime(image.composition, assets, 'svg')
+      .then((v) => alive && setSvg({ comp: image.composition, svg: v }))
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [needed, image, assets]);
+  return svg && image && svg.comp === image.composition ? svg.svg : undefined;
+}
+
 export function GenerateBar({ project, card, target }: Props): React.JSX.Element {
   const { map } = useLocalAvailability();
   const { tasks } = useDesign();
+  const { gen, setGen, imageTarget, selectedId } = useDesignCtx();
+  const media: GenMedia = gen.media;
   const [mode, setMode] = useState<GenMode>('diverge');
   const [agents, setAgents] = usePersisted<AgentId[]>('design.agents', ['claude', 'codex', 'antigravity'], isAgents);
   const [channel, setChannel] = usePersisted<DesignChannel>('design.channel', 'subscription', isChannel);
+  const [dirList, setDirList] = usePersisted<string[]>('design.imageDirections', encodeDirections(DEFAULT_DIRECTIONS));
+  const directions = useMemo(() => decodeDirections(dirList), [dirList]);
+  const setDirections = (d: Record<AgentId, DirectionMode>): void => setDirList(encodeDirections(d));
+  const [size, setSize] = usePersisted<ImageSize>('design.imageSize', '1024x1024', isSize);
+  const [prompt, setPrompt] = useState('');
+  const [desc, setDesc] = useState('');
   const [variants, setVariants] = useState(3);
   const missingPages = useMemo(
     () => (project.brief?.pages ?? []).filter((p) => card && !card.spec.pages.some((x) => x.id === p.id)),
@@ -73,11 +196,34 @@ export function GenerateBar({ project, card, target }: Props): React.JSX.Element
   const [pageId, setPageId] = useState<string | undefined>(undefined);
   const expandPage = missingPages.find((p) => p.id === pageId)?.id ?? missingPages[0]?.id;
 
+  const selectedCard = project.cards.find((c) => c.id === selectedId);
+  const image = selectedCard?.kind === 'image' ? selectedCard : undefined;
+  const refIds = selectedCard?.kind === 'reference' ? [selectedCard.asset.id] : undefined;
+  const single = media === 'ui' ? mode === 'expand' : gen.imageMode !== 'diverge';
+  const selectedAgents = single ? agents.slice(0, 1) : agents;
+
   const routes: DesignRoute[] = useMemo(
-    () => (mode === 'expand' ? agents.slice(0, 1) : agents).map((agent) => ({ agent, channel, provider: PROVIDER[agent] })),
-    [agents, channel, mode],
+    () => selectedAgents.map((agent) => ({ agent, channel, provider: PROVIDER[agent] })),
+    // selectedAgents 由 agents / single 推出
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [agents, channel, single],
   );
-  const built = buildOp(mode, routes, project, card, target, variants, expandPage);
+  const needSketch = media === 'image' && gen.imageMode === 'diverge' && routes.some((r) => directions[r.agent] === 'sketch-to-image');
+  const sketchSvg = useSketchSvg(project, image, needSketch);
+  const built =
+    media === 'ui'
+      ? buildOp(mode, routes, project, card, target, variants, expandPage)
+      : buildImageOp({
+          mode: gen.imageMode,
+          routes,
+          directions,
+          prompt: gen.imageMode === 'diverge' ? prompt : desc,
+          size,
+          image,
+          imageTarget,
+          sketchSvg,
+          referenceAssetIds: refIds,
+        });
   const opKey = 'op' in built ? JSON.stringify(built.op) : '';
 
   const [estimates, setEstimates] = useState<{ key: string; list?: DesignEstimate[]; error?: string } | null>(null);
@@ -96,27 +242,50 @@ export function GenerateBar({ project, card, target }: Props): React.JSX.Element
     };
   }, [opKey, project.id]);
   const est = estimates?.key === opKey ? estimates : null;
+  const flow = useGenerateWithPrice();
 
   const running = Object.values(tasks).filter((t) => t.status === 'running');
   const toggle = (a: AgentId): void => {
-    if (mode === 'expand') return setAgents([a, ...agents.filter((x) => x !== a)]);
+    if (single) return setAgents([a, ...agents.filter((x) => x !== a)]);
     setAgents(agents.includes(a) ? agents.filter((x) => x !== a) : AGENTS.filter((x) => x === a || agents.includes(x)));
   };
-  const selectedAgents = mode === 'expand' ? agents.slice(0, 1) : agents;
+  const paid = est?.list ? isPaid(est.list) : channel === 'api';
 
   return (
     <div className="dz-gen composer-card">
       <div className="dz-gen-row">
-        <Segmented<GenMode>
+        <Segmented<GenMedia>
           size="sm"
-          value={mode}
-          onChange={setMode}
+          value={media}
+          onChange={(m) => setGen({ media: m })}
           options={[
-            { value: 'diverge', label: '发散', title: '所选 Agent 各出一个方向' },
-            { value: 'refine', label: '收敛', title: '只改选中的区块，出 1–3 个变体' },
-            { value: 'expand', label: '补页', title: '按简报补全其他页面' },
+            { value: 'ui', label: '界面', title: '页面与组件设计' },
+            { value: 'image', label: '图片', title: '分层构图：AI 图层、代码图形、文字、素材' },
           ]}
         />
+        {media === 'ui' ? (
+          <Segmented<GenMode>
+            size="sm"
+            value={mode}
+            onChange={setMode}
+            options={[
+              { value: 'diverge', label: '发散', title: '所选 Agent 各出一个方向' },
+              { value: 'refine', label: '收敛', title: '只改选中的区块，出 1–3 个变体' },
+              { value: 'expand', label: '补页', title: '按简报补全其他页面' },
+            ]}
+          />
+        ) : (
+          <Segmented<ImageGenMode>
+            size="sm"
+            value={gen.imageMode}
+            onChange={(m) => setGen({ imageMode: m })}
+            options={[
+              { value: 'diverge', label: '发散', title: '所选 Agent 按各自的融合模式各出一张' },
+              { value: 'redo', label: '重做图层', title: '只重新生成选中的图层' },
+              { value: 'inpaint', label: '局部重绘', title: '只重绘选中图层里框选的区域' },
+            ]}
+          />
+        )}
         <div className="dz-gen-agents" role="group" aria-label="选择 Agent">
           {AGENTS.map((a) => {
             const on = selectedAgents.includes(a);
@@ -142,10 +311,19 @@ export function GenerateBar({ project, card, target }: Props): React.JSX.Element
           onChange={setChannel}
           options={[
             { value: 'subscription', label: '订阅', title: '使用各家订阅通道的额度' },
-            { value: 'api', label: 'API', title: '使用 API 通道按量付费（暂未开放）' },
+            { value: 'api', label: 'API', title: '按量付费 API 通道：每次生成前都会弹窗确认费用' },
           ]}
         />
-        {mode === 'refine' && (
+        {media === 'image' && gen.imageMode === 'diverge' && (
+          <select className="dz-image-size" aria-label="图片尺寸" value={size} onChange={(e) => setSize(e.target.value as ImageSize)}>
+            {IMAGE_SIZES.map((v) => (
+              <option key={v} value={v}>
+                {v.replace('x', '×')}
+              </option>
+            ))}
+          </select>
+        )}
+        {media === 'ui' && mode === 'refine' && (
           <label className="dz-variants">
             变体
             <select value={variants} aria-label="变体数" onChange={(e) => setVariants(Number(e.target.value))}>
@@ -157,7 +335,7 @@ export function GenerateBar({ project, card, target }: Props): React.JSX.Element
             </select>
           </label>
         )}
-        {mode === 'expand' && missingPages.length > 0 && (
+        {media === 'ui' && mode === 'expand' && missingPages.length > 0 && (
           <select className="dz-expand-page" aria-label="目标页面" value={expandPage} onChange={(e) => setPageId(e.target.value)}>
             {missingPages.map((p) => (
               <option key={p.id} value={p.id}>
@@ -167,24 +345,73 @@ export function GenerateBar({ project, card, target }: Props): React.JSX.Element
           </select>
         )}
       </div>
+      {media === 'image' && gen.imageMode === 'diverge' && routes.length > 0 && (
+        <div className="dz-gen-row dz-fusion" role="group" aria-label="融合模式">
+          {routes.map((r) => (
+            <label key={r.agent} className="dz-fusion-item" title={DIRECTION_LABELS[directions[r.agent]]?.hint}>
+              <AgentAvatar agent={r.agent} size="sm" />
+              <select
+                aria-label={`${AGENT_LABELS[r.agent]} 融合模式`}
+                value={directionOptions(r.agent).includes(directions[r.agent]) ? directions[r.agent] : DEFAULT_DIRECTIONS[r.agent]}
+                disabled={directionOptions(r.agent).length < 2}
+                onChange={(e) => setDirections({ ...directions, [r.agent]: e.target.value as DirectionMode })}
+              >
+                {directionOptions(r.agent).map((m) => (
+                  <option key={m} value={m} title={DIRECTION_LABELS[m].hint}>
+                    {DIRECTION_LABELS[m].label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ))}
+        </div>
+      )}
+      {media === 'image' && (
+        <textarea
+          className="dz-gen-prompt"
+          rows={1}
+          aria-label={gen.imageMode === 'diverge' ? '图片需求' : '修改说明'}
+          placeholder={
+            gen.imageMode === 'diverge'
+              ? '描述想要的图片，例如：深色科技风的发布会海报，标题「星河 2027」'
+              : gen.imageMode === 'redo'
+                ? '描述这个图层要怎么重做'
+                : '描述框选区域要怎么改'
+          }
+          value={gen.imageMode === 'diverge' ? prompt : desc}
+          onChange={(e) => (gen.imageMode === 'diverge' ? setPrompt(e.target.value) : setDesc(e.target.value))}
+        />
+      )}
       <div className="dz-gen-row dz-gen-foot">
         <div className="dz-gen-info">
           {'reason' in built ? (
             <span className="muted small">{built.reason}</span>
           ) : (
             <>
+              {(built.op.kind === 'image-redo-layer' || built.op.kind === 'image-inpaint') && image && (
+                <span className="dz-gen-target small">
+                  {built.op.kind === 'image-redo-layer' ? '重做' : '重绘'}：
+                  {layerLabel(image.composition.layers.find((l) => l.id === (built.op as { layerId: string }).layerId)!)}
+                  {built.op.kind === 'image-inpaint' && ` · ${built.op.region.width}×${built.op.region.height}`}
+                </span>
+              )}
               {built.op.kind === 'refine' && card && (
                 <span className="dz-gen-target small" title={built.op.path}>
                   修改：{blockLabel(card.spec, built.op.path)}
                   {built.op.annotationIds.length > 0 && ` · ${built.op.annotationIds.length} 条批注`}
                 </span>
               )}
-              {(est?.list ?? routes.map((route) => ({ route }) as DesignEstimate)).map((e) => (
-                <span key={e.route.agent} className="dz-gen-route">
+              {(est?.list ?? routes.map((route) => ({ route }) as DesignEstimate)).map((e, i) => (
+                <span key={`${e.route.agent}-${i}`} className="dz-gen-route">
                   <Pill tone={e.route.channel === 'api' ? 'warn' : 'neutral'}>{routeLabel(e.route)}</Pill>
                   {e.inputTokens != null && <span className="muted small">{estimateText(e)}</span>}
                 </span>
               ))}
+              {est?.list && isPaid(est.list) && (
+                <span className="dz-gen-paid small" title="按量付费，发起前会弹窗确认服务商与费用">
+                  按量付费 · 约 {usd(totalUsd(est.list))}
+                </span>
+              )}
               {est?.error && <span className="dz-gen-error small">{est.error}</span>}
             </>
           )}
@@ -199,11 +426,12 @@ export function GenerateBar({ project, card, target }: Props): React.JSX.Element
         )}
         <RoundButton
           icon="arrowUp"
-          label={'op' in built ? '开始生成' : built.reason}
-          disabled={!('op' in built)}
-          onClick={() => 'op' in built && void generate(built.op)}
+          label={'op' in built ? (paid ? '报价并确认' : '开始生成') : built.reason}
+          disabled={!('op' in built) || flow.busy}
+          onClick={() => 'op' in built && void flow.start(built.op)}
         />
       </div>
+      {flow.dialog}
     </div>
   );
 }

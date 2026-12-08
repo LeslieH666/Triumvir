@@ -136,8 +136,8 @@ export class CodexAdapter implements AgentAdapter {
     if (!found) {
       throw new Error('本机找不到 Codex。请先安装，或在左侧 Agent 面板选择已有路径。');
     }
-    if (ctx.textOnly) {
-      const events = textOnlyEvents(found.path, task, ctx);
+    if (ctx.textOnly || ctx.designImage) {
+      const events = designEvents(found.path, task, ctx);
       yield* translateEvents(events, () => undefined, true);
       return;
     }
@@ -242,15 +242,17 @@ async function* translateEvents(
 }
 
 // SDK 不暴露忽略用户配置、临时会话或 windowsHide；设计模式仍复用同一本机 CLI 和事件适配。
-async function* textOnlyEvents(bin: string, task: TaskSpec, ctx: RunContext): AsyncIterable<ThreadEvent> {
+async function* designEvents(bin: string, task: TaskSpec, ctx: RunContext): AsyncIterable<ThreadEvent> {
   ctx.signal.throwIfAborted();
   const env = omitEnvironmentKeys(buildCodexEnv(bin) ?? process.env,
     ['OPENAI_API_KEY', 'CODEX_API_KEY', 'OPENAI_BASE_URL', 'CODEX_BASE_URL']);
-  const disabled = ['shell_tool', 'unified_exec', 'apps', 'plugins', 'hooks', 'image_generation', 'multi_agent', 'view_image'];
+  const disabled = ['shell_tool', 'unified_exec', 'apps', 'plugins', 'hooks', 'multi_agent', 'view_image'];
   const args = [
     'exec', '--json', '--ephemeral', '--ignore-user-config', '--ignore-rules', '--skip-git-repo-check',
     '--sandbox', 'read-only', '--config', 'approval_policy="never"', '--config', 'web_search="disabled"',
     '--config', 'force_login_method="chatgpt"',
+    ctx.designImage ? '--enable' : '--disable', 'image_generation',
+    ...(ctx.designImage?.referencePaths.flatMap((file) => ['--image', file]) ?? []),
     ...disabled.flatMap((feature) => ['--disable', feature]),
     ...(task.model ? ['--model', task.model] : []),
     ...(task.effort ? ['--config', `model_reasoning_effort=${JSON.stringify(task.effort)}`] : []),

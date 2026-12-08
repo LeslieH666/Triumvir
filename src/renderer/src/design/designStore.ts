@@ -9,7 +9,7 @@
 import { useSyncExternalStore } from 'react';
 import { AGENT_LABELS } from '@shared/types';
 import { applyPatch, invertPatch } from '@shared/design/patch';
-import type { DesignOp, DesignProgress, DesignProject, DesignProjectSummary, DesignRoute, Patch } from '@shared/design/types';
+import type { AssetRef, DesignError, DesignOp, DesignProgress, DesignProject, DesignProjectSummary, DesignRoute, Patch } from '@shared/design/types';
 import { designApi } from './api';
 
 export interface UndoEntry {
@@ -41,9 +41,11 @@ export interface DesignState {
   /** 有未提交或提交中的本地修改 */
   dirty: boolean;
   tasks: Record<string, TaskInfo>;
+  /** 当前项目的资产库（listAssets）；null 表示尚未加载 */
+  library: AssetRef[] | null;
 }
 
-const INITIAL: DesignState = { list: null, project: null, opening: null, error: null, undo: [], redo: [], dirty: false, tasks: {} };
+const INITIAL: DesignState = { list: null, project: null, opening: null, error: null, undo: [], redo: [], dirty: false, tasks: {}, library: null };
 let state: DesignState = INITIAL;
 const listeners = new Set<() => void>();
 
@@ -118,7 +120,35 @@ export async function createProject(name: string): Promise<boolean> {
 
 function setProject(p: DesignProject | null): void {
   pending = [];
-  set({ project: p, undo: [], redo: [], dirty: false, opening: null, error: null });
+  set({ project: p, undo: [], redo: [], dirty: false, opening: null, error: null, library: null });
+  if (p) void loadLibrary();
+}
+
+// ───────────────────────── 资产库 ─────────────────────────
+
+/** 读取当前项目的资产库；失败时退回项目文档里的 assets（例如后端尚未实现 listAssets） */
+export async function loadLibrary(): Promise<void> {
+  const p = state.project;
+  if (!p) return;
+  let list: AssetRef[] = p.assets;
+  try {
+    const r = await designApi().listAssets(p.id);
+    if (r.ok) list = r.value;
+  } catch {
+    /* 退回项目文档里的 assets */
+  }
+  if (state.project?.id === p.id) set({ library: mergeAssets(list, state.project.assets) });
+}
+
+function mergeAssets(...lists: AssetRef[][]): AssetRef[] {
+  const seen = new Map<string, AssetRef>();
+  for (const l of lists) for (const a of l) if (a && typeof a.id === 'string' && !seen.has(a.id)) seen.set(a.id, a);
+  return [...seen.values()];
+}
+
+/** 资产库与项目文档里登记的资产的并集（拖放校验、图层引用都用它） */
+export function knownAssets(): AssetRef[] {
+  return mergeAssets(state.library ?? [], state.project?.assets ?? []);
 }
 
 export async function openProject(id: string): Promise<boolean> {
@@ -280,15 +310,27 @@ async function reload(id: string, error: string): Promise<void> {
 
 // ───────────────────────── 生成 ─────────────────────────
 
-export async function generate(op: DesignOp): Promise<string | null> {
+export type GenerateOutcome = { ok: true; taskId: string } | { ok: false; error: DesignError };
+
+/** 需要重新报价、由价格确认弹窗处理的错误码（不显示在顶部横幅） */
+export const PRICE_CONFIRMATION_REQUIRED = 'PRICE_CONFIRMATION_REQUIRED';
+
+/**
+ * 发起生成。confirmedToken：按量付费路线经用户确认后的报价凭据（estimate 返回的 confirmation.token）。
+ * 调用前先 flush，确保 baseRev 是最新的。
+ */
+export async function generate(op: DesignOp, confirmedToken?: string): Promise<GenerateOutcome> {
   await flush();
   const p = state.project;
-  if (!p) return null;
-  const r = await designApi().generate(p.id, op, p.rev);
-  if (!r.ok) return set({ error: r.error.message }), null;
+  if (!p) return { ok: false, error: { code: 'NO_PROJECT', message: '没有打开的设计项目', retryable: false } };
+  const r = confirmedToken === undefined ? await designApi().generate(p.id, op, p.rev) : await designApi().generate(p.id, op, p.rev, confirmedToken);
+  if (!r.ok) {
+    if (r.error.code !== PRICE_CONFIRMATION_REQUIRED) set({ error: r.error.message });
+    return { ok: false, error: r.error };
+  }
   const t: TaskInfo = { taskId: r.value.taskId, kind: op.kind, status: 'running', started: [], cards: 0, errors: [] };
   set({ tasks: { ...state.tasks, [t.taskId]: t } });
-  return t.taskId;
+  return { ok: true, taskId: t.taskId };
 }
 
 export async function cancelTask(taskId: string): Promise<void> {
@@ -310,7 +352,7 @@ export function onProgress(e: DesignProgress): void {
     if (state.project?.id === e.projectId) set({ error: e.route ? `${AGENT_LABELS[e.route.agent]}：${e.error.message}` : e.error.message });
   }
   else if (e.type === 'done') updateTask(e.taskId, (t) => ({ status: t.errors.length && !t.cards ? 'error' : 'done' }));
-  else if (e.type === 'card') updateTask(e.taskId, (t) => ({ cards: t.cards + 1 }));
+  else if (e.type === 'card' || e.type === 'image-card') updateTask(e.taskId, (t) => ({ cards: t.cards + 1 }));
 
   const p = state.project;
   if (!p || p.id !== e.projectId) {
@@ -328,6 +370,20 @@ export function onProgress(e: DesignProgress): void {
         cards: has ? p.cards : [...p.cards, e.card],
         edges: hasEdge ? p.edges : [...p.edges, e.edge!],
       },
+    });
+  } else if (e.type === 'image-card') {
+    const has = p.cards.some((c) => c.id === e.card.id);
+    const hasEdge = !e.edge || p.edges.some((x) => x.id === e.edge!.id);
+    const assets = mergeAssets(p.assets, e.assets ?? []);
+    set({
+      project: {
+        ...p,
+        rev: settled() ? Math.max(p.rev, e.rev) : p.rev,
+        cards: has ? p.cards : [...p.cards, e.card],
+        edges: hasEdge ? p.edges : [...p.edges, e.edge!],
+        assets,
+      },
+      library: mergeAssets(state.library ?? [], e.assets ?? []),
     });
   } else if (e.type === 'brief') {
     // 简报与模拟数据一起生成，事件里只有简报：空闲时重新打开以取得模拟数据

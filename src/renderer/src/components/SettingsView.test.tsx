@@ -53,7 +53,7 @@ describe('设置页', () => {
   it('左侧列出全部分类，无效分类回退到「通用」', () => {
     render(<Harness initial="nope" />);
     const nav = screen.getByRole('navigation', { name: '设置分类' });
-    expect([...nav.querySelectorAll('.settings-nav-item')].map((b) => b.textContent)).toEqual(['通用', '成员', '远程设备', '对话与存储', '更新', '关于']);
+    expect([...nav.querySelectorAll('.settings-nav-item')].map((b) => b.textContent)).toEqual(['通用', '成员', '图片 API', '远程设备', '对话与存储', '更新', '关于']);
     expect(heading()).toBe('通用');
     expect(screen.getByText('外观')).toBeTruthy();
     const active = screen.getByRole('button', { name: '通用' });

@@ -7,7 +7,7 @@ import { estimateTokens } from '@shared/context';
 import { applyPatch, readPointer, rebasePatch } from '@shared/design/patch';
 import { validateSpec } from '@shared/design/spec';
 import type {
-  CandidateCard, DesignBrief, DesignEdge, DesignEstimate, DesignOp, DesignProgress, DesignProject,
+  CandidateCard, DesignBrief, DesignEdge, DesignEstimate, DesignOp, UiDesignOp, DesignProgress, DesignProject,
   DesignRoute, DesignSpec, MockData,
 } from '@shared/design/types';
 import type { AgentId, AvailabilityMap } from '@shared/types';
@@ -16,6 +16,7 @@ import type { AgentAdapter } from '../agents/types';
 import { DesignFailure, designError } from './errors';
 import { jsonResponse, systemPrompt } from './prompts';
 import { briefResponseSchema, opSchema, patchSchema } from './schema';
+import { ImageGenerator, isImageOperation } from './image-generate';
 import { assertRev, DesignStore } from './store';
 
 const MODEL: Record<AgentId, { strong: string; light: string; provider: DesignRoute['provider'] }> = {
@@ -54,7 +55,7 @@ function assertRoute(route: DesignRoute): void {
   }
 }
 
-function modelRoute(route: DesignRoute, kind: DesignOp['kind']): DesignRoute {
+function modelRoute(route: DesignRoute, kind: UiDesignOp['kind']): DesignRoute {
   if (route.channel === 'api' || route.model) return route;
   return { ...route, model: kind === 'diverge' ? MODEL[route.agent].strong : MODEL[route.agent].light };
 }
@@ -97,11 +98,13 @@ export class DesignGenerator {
     private readonly adapters: Record<AgentId, AgentAdapter>,
     private readonly briefRoute: DesignRoute | (() => Promise<DesignRoute>) = DEFAULT_BRIEF_ROUTE,
     private readonly repairOutput = true,
+    private readonly images = new ImageGenerator(store, userData, adapters),
   ) {}
 
   async estimate(id: string, operation: DesignOp): Promise<DesignEstimate[]> {
     const project = await this.store.open(id);
-    const op = this.parseOp(operation);
+    if (isImageOperation(operation)) return this.images.estimate(project, operation);
+    const op = this.parseOp(operation as UiDesignOp);
     const { jobs } = await this.prepare(project, op);
     return jobs.map((job) => {
       assertRoute(job.route);
@@ -117,10 +120,20 @@ export class DesignGenerator {
     });
   }
 
-  async generate(id: string, operation: DesignOp, baseRev: number, send: Send): Promise<{ taskId: string }> {
+  async generate(id: string, operation: DesignOp, baseRev: number, send: Send, confirmedToken?: string): Promise<{ taskId: string }> {
     const project = await this.store.open(id);
+    if (isImageOperation(operation)) {
+      const work = this.images.authorize(project, operation, baseRev, confirmedToken);
+      assertRev(project, baseRev);
+      const taskId = randomUUID();
+      const controller = new AbortController();
+      this.tasks.set(taskId, controller);
+      setImmediate(() => void this.images.run(taskId, project, work, controller.signal, send)
+        .finally(() => this.tasks.delete(taskId)));
+      return { taskId };
+    }
     assertRev(project, baseRev);
-    const op = this.parseOp(operation);
+    const op = this.parseOp(operation as UiDesignOp);
     const { jobs, parent } = await this.prepare(project, op);
     if (jobs.every((job) => job.route.channel === 'api')) throw new DesignFailure('NOT_IMPLEMENTED', API_UNAVAILABLE);
     const taskId = randomUUID();
@@ -142,14 +155,14 @@ export class DesignGenerator {
     for (const task of this.tasks.values()) task.abort();
   }
 
-  private parseOp(operation: DesignOp): DesignOp {
+  private parseOp(operation: UiDesignOp): UiDesignOp {
     const parsed = opSchema.safeParse(operation);
     if (!parsed.success) throw new DesignFailure('INVALID_INPUT', '生成参数无效，请检查输入内容、通道和变体数');
     return parsed.data.kind === 'brief' && operation.kind === 'brief'
       ? { ...parsed.data, text: operation.text } : parsed.data;
   }
 
-  private async prepare(project: DesignProject, op: DesignOp): Promise<{ jobs: Job[]; parent?: CandidateCard }> {
+  private async prepare(project: DesignProject, op: UiDesignOp): Promise<{ jobs: Job[]; parent?: CandidateCard }> {
     const prefix = systemPrompt(op.kind);
     const job = (route: DesignRoute, input: unknown, parse: Job['parse'], variants = 1): Job =>
       ({ route: modelRoute(route, op.kind), prefix, prompt: JSON.stringify(input), parse, outputTokens: OUTPUT_TOKENS[op.kind] * variants });
@@ -261,7 +274,7 @@ export class DesignGenerator {
     }
   }
 
-  private async run(taskId: string, project: DesignProject, op: DesignOp, jobs: Job[], parent: CandidateCard | undefined,
+  private async run(taskId: string, project: DesignProject, op: UiDesignOp, jobs: Job[], parent: CandidateCard | undefined,
     signal: AbortSignal, send: Send): Promise<void> {
     const emit: Send = (event) => { try { send(event); } catch { /* 窗口可能已关闭 */ } };
     const base = { taskId, projectId: project.id };

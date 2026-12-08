@@ -1,4 +1,4 @@
-// 用法：node scripts/design-smoke.mjs [codex|claude|antigravity] [--brief-only]
+// 用法：node scripts/design-smoke.mjs [codex|claude|antigravity] [--brief-only|--image]
 // 需要本机已登录对应订阅。会消耗订阅额度，在临时目录创建并清理测试项目。
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -7,16 +7,17 @@ import { createServer } from 'vite';
 
 const [agent = 'codex', mode, ...extra] = process.argv.slice(2);
 const providers = { codex: 'openai', claude: 'anthropic', antigravity: 'google' };
-if (!Object.hasOwn(providers, agent) || (mode !== undefined && mode !== '--brief-only') || extra.length) {
-  console.error('用法：node scripts/design-smoke.mjs [codex|claude|antigravity] [--brief-only]');
+if (!Object.hasOwn(providers, agent) || (mode !== undefined && !['--brief-only', '--image'].includes(mode)) || extra.length) {
+  console.error('用法：node scripts/design-smoke.mjs [codex|claude|antigravity] [--brief-only|--image]');
   process.exit(2);
 }
 const briefOnly = mode === '--brief-only';
+const imageOnly = mode === '--image';
 const route = { agent, channel: 'subscription', provider: providers[agent] };
 const userData = await mkdtemp(join(tmpdir(), 'triumvir-design-smoke-'));
 const server = await createServer({
   configFile: false, logLevel: 'error', resolve: { alias: { '@shared': join(import.meta.dirname, '..', 'src', 'shared') } },
-  server: { middlewareMode: true, hmr: false },
+  server: { middlewareMode: true, hmr: false, ws: false },
 });
 try {
   const [{ DesignStore }, { DesignGenerator }, { adapters }, quotaModule] = await Promise.all([
@@ -49,6 +50,7 @@ try {
         if (progress.type === 'error') failure = progress.error;
         if (progress.type === 'brief') console.log('  简报', progress.brief.pages.length, '页，rev', progress.rev);
         if (progress.type === 'card') console.log('  候选', progress.card.spec.name, 'rev', progress.rev, progress.edge ? '已连接父卡片' : '');
+        if (progress.type === 'image-card') console.log('  图片', progress.card.name, 'rev', progress.rev, '资产', progress.assets.length);
         if (progress.type === 'done') {
           if (failure) reject(new Error(failure.code + ' · ' + failure.message));
           else resolve();
@@ -60,30 +62,48 @@ try {
 
   await getQuota('订阅额度（前）');
   try {
-    await run({ kind: 'brief', text: '为个人投资者做一个中文投资概览，规划一个页面。展示虚构组合指标和持仓走势，界面简洁。' });
-    if (briefOnly) {
-      if (!project.brief || !project.mockData || project.rev !== 1 || project.cards.length) {
-        throw new Error('简报及模拟数据未按契约保存');
+    if (imageOnly) {
+      await run({ kind: 'image-diverge', prompt: 'Minimal flat blue circle on a plain white background.',
+        size: { width: 1024, height: 1024 }, directions: [{ route, mode: agent === 'claude' ? 'svg-only' : 'ai-background' }] });
+      const card = project.cards[0];
+      if (project.cards.length !== 1 || card?.kind !== 'image' || project.rev !== 1) throw new Error('图片卡片未按契约保存');
+      if (agent !== 'claude') {
+        const asset = project.assets[0];
+        if (project.assets.length !== 1 || !card.composition.layers.some((layer) => layer.resultAssetId === asset?.id)) {
+          throw new Error('生成图片未进入资产库');
+        }
+        const url = await store.assetUrl(project.id, asset.id);
+        if (!url.startsWith(`data:${asset.mime};base64,`) || url.length < 128) throw new Error('生成资产不可读取');
+        console.log('图片入库通过', JSON.stringify({ mime: asset.mime, id: asset.id, rev: project.rev }));
+      } else if (card.composition.layers[0]?.kind !== 'svg') {
+        throw new Error('未生成 SVG 图层');
       }
-      console.log('brief 冒烟通过', JSON.stringify({
-        summary: project.brief.summary, pages: project.brief.pages.map(({ name }) => name),
-        mockDataKeys: Object.keys(project.mockData), rev: project.rev,
-      }));
     } else {
-      await run({ kind: 'diverge', routes: [route] });
-      const parent = project.cards.find((card) => card.kind === 'candidate');
-      if (!parent?.spec.pages[0].blocks[0]) throw new Error('发散结果缺少可调整的区块');
-      const path = '/pages/0/blocks/0';
-      project = await store.save(project.id, project.rev, [{
-        op: 'add', path: '/cards/0/annotations/-',
-        value: { id: 'smoke-note', path, text: '将此区块的标题改为「组合概览」', createdAt: Date.now() },
-      }]);
-      await run({ kind: 'refine', parentCardId: parent.id, path, annotationIds: ['smoke-note'], variants: 1, routes: [route] });
-      if (project.cards.length !== 2 || project.edges.length !== 1 || project.edges[0].from !== parent.id ||
-          project.cards[1].spec.pages[0].blocks[0].title !== '组合概览') {
-        throw new Error('局改结果、派生边或标题不符合预期');
+      await run({ kind: 'brief', text: '为个人投资者做一个中文投资概览，规划一个页面。展示虚构组合指标和持仓走势，界面简洁。' });
+      if (briefOnly) {
+        if (!project.brief || !project.mockData || project.rev !== 1 || project.cards.length) {
+          throw new Error('简报及模拟数据未按契约保存');
+        }
+        console.log('brief 冒烟通过', JSON.stringify({
+          summary: project.brief.summary, pages: project.brief.pages.map(({ name }) => name),
+          mockDataKeys: Object.keys(project.mockData), rev: project.rev,
+        }));
+      } else {
+        await run({ kind: 'diverge', routes: [route] });
+        const parent = project.cards.find((card) => card.kind === 'candidate');
+        if (!parent?.spec.pages[0].blocks[0]) throw new Error('发散结果缺少可调整的区块');
+        const path = '/pages/0/blocks/0';
+        project = await store.save(project.id, project.rev, [{
+          op: 'add', path: '/cards/0/annotations/-',
+          value: { id: 'smoke-note', path, text: '将此区块的标题改为「组合概览」', createdAt: Date.now() },
+        }]);
+        await run({ kind: 'refine', parentCardId: parent.id, path, annotationIds: ['smoke-note'], variants: 1, routes: [route] });
+        if (project.cards.length !== 2 || project.edges.length !== 1 || project.edges[0].from !== parent.id ||
+            project.cards[1].spec.pages[0].blocks[0].title !== '组合概览') {
+          throw new Error('局改结果、派生边或标题不符合预期');
+        }
+        console.log('冒烟通过：brief → diverge → refine，2 张候选卡片、1 条派生边，rev', project.rev);
       }
-      console.log('冒烟通过：brief → diverge → refine，2 张候选卡片、1 条派生边，rev', project.rev);
     }
   } finally {
     await getQuota('订阅额度（后）');

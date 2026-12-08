@@ -49,15 +49,17 @@ function readValidJsonRaw(file: string): string | null {
  * 1. 先写同目录临时文件；
  * 2. 若旧主文件存在且通过 JSON 解析验证，才通过临时文件 + rename 原子更新 .bak（避免用已损坏的主文件覆盖好备份）；
  * 3. 通过带 Windows 有界重试的 rename 替换主文件。
+ * privateFile 使用 0600 临时文件并清理旧备份，不生成新备份。
  */
-export function writeJsonAtomic(file: string, data: unknown): void {
+export function writeJsonAtomic(file: string, data: unknown, options?: { privateFile: true }): void {
   mkdirSync(dirname(file), { recursive: true });
   const json = JSON.stringify(data, null, 2);
   const tmp = `${file}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
   try {
-    writeFileSync(tmp, json, 'utf8');
-
-    const prevValid = readValidJsonRaw(file);
+    writeFileSync(tmp, json, { encoding: 'utf8', flag: 'wx', mode: options?.privateFile ? 0o600 : undefined });
+    // Secret stores must never retain old credentials in an automatic backup.
+    if (options?.privateFile) rmSync(`${file}.bak`, { force: true });
+    const prevValid = options?.privateFile ? null : readValidJsonRaw(file);
     if (prevValid !== null) {
       const bakTmp = `${file}.bak.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
       try {

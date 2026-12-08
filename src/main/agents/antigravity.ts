@@ -4,8 +4,9 @@ import { mkdtemp, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import type { AgentEvent, AgentHealth, TaskSpec } from '@shared/types';
+import type { AgentEvent, AgentHealth, AgentMediaArtifact, TaskSpec } from '@shared/types';
 import { collaborationPreamble, SessionNotFoundError, type AgentAdapter, type RunContext } from './types';
 
 const execFileP = promisify(execFile);
@@ -19,6 +20,10 @@ const WIN_APP_DIRS = [
 ].flatMap((root) => root ? [join(root, 'antigravity')] : []);
 const APPS = IS_WINDOWS ? WIN_APP_DIRS.map((dir) => join(dir, 'Antigravity.exe')) : ['/Applications/Antigravity.app'];
 const POLL_MS = 3000;
+const CHAT_IMAGE_WAIT_MS = 30_000;
+const DESIGN_IMAGE_WAIT_MS = 180_000;
+const IMAGE_POLL_TIMEOUT_MS = 2_000;
+const MAX_UNAVAILABLE_IMAGE_POLLS = 5;
 const TIMEOUT_MS = 30 * 60 * 1000;
 const DISCOVERY_TTL_MS = 4000;
 const PROMPT_ARG_LIMIT = 24000;
@@ -115,6 +120,10 @@ export class AntigravityAdapter implements AgentAdapter {
     const ep = await discover(ctx.signal);
     if ('error' in ep) throw new Error(ep.error);
 
+    if (ctx.designImage) {
+      yield* this.runConversation({ ...task, model: undefined, resumeSessionId: undefined }, ctx, ep, task.prompt);
+      return;
+    }
     if (ctx.textOnly) {
       const prompt = [ctx.systemPromptAppend, task.prompt].filter(Boolean).join('\n\n');
       const model = antigravityTextModel(task.model, prompt);
@@ -192,11 +201,21 @@ export class AntigravityAdapter implements AgentAdapter {
     yield { kind: 'status', text: '已提交给 Antigravity，等待完成…' };
 
     activeConversations.set(conversationId, ep);
+    const imageChildren = new Set<string>();
+    const finishedChildren = new Set<string>();
+    const media = new Map<string, AgentMediaArtifact>();
+    const trackImageChildren = (steps: Step[]): void => {
+      if (ctx.textOnly) return;
+      for (const id of imageSubagentIds(steps, task.resumeSessionId ? prompt : undefined)) {
+        if (id !== conversationId) imageChildren.add(id);
+      }
+    };
     let cancelSent = false;
     const ensureCancel = async (): Promise<void> => {
       if (cancelSent) return;
       cancelSent = true;
-      await cancelConversation(ep, conversationId!);
+      const children = [...imageChildren].filter((id) => !finishedChildren.has(id));
+      await Promise.all([conversationId!, ...children].map((id) => cancelConversation(ep, id)));
     };
     const onAbort = (): void => {
       void ensureCancel();
@@ -211,6 +230,8 @@ export class AntigravityAdapter implements AgentAdapter {
     let completedNormally = false;
     try {
     const started = Date.now();
+    let waitingForImagesSince: number | undefined;
+    const unavailableImagePolls = new Map<string, number>();
     let seenSteps = 0;
     let lastReply = '';
     let lastState = '';
@@ -222,7 +243,8 @@ export class AntigravityAdapter implements AgentAdapter {
       await sleep(POLL_MS, undefined, { signal: ctx.signal });
       // 读取新完成的步骤：回复作为文本、其余步骤作为工具调用展示
       const steps = await stepsOf(ep, conversationId, ctx.signal);
-      if (ctx.textOnly && steps.slice(seenSteps).some(designToolStep)) {
+      trackImageChildren(steps);
+      if (steps.slice(seenSteps).some((step) => blockedDesignStep(step, ctx))) {
         yield { kind: 'tool', name: 'Antigravity' };
         return;
       }
@@ -277,6 +299,7 @@ export class AntigravityAdapter implements AgentAdapter {
         yield { kind: 'status', text: `Antigravity：${STATE_LABEL[state] ?? state}` };
       }
       if (state === 'RUN_STATE_RUNNING' || state === 'RUN_STATE_CANCELLING') {
+        waitingForImagesSince = undefined;
         sawRunning = true;
         idlePolls = 0;
       } else if (state === 'RUN_STATE_IDLE') {
@@ -284,10 +307,49 @@ export class AntigravityAdapter implements AgentAdapter {
         // 见过运行态后回到空闲 = 完成；若一直没捕捉到运行态（任务极快），连续空闲 2 次也视为完成
         if (sawRunning || idlePolls >= 2) {
           // 再读一次，避免漏掉最后一步
-          const finalSteps = (await stepsOf(ep, conversationId, ctx.signal)).slice(seenSteps);
-          if (ctx.textOnly && finalSteps.some(designToolStep)) {
+          const latestSteps = await stepsOf(ep, conversationId, ctx.signal);
+          const finalSteps = latestSteps.slice(seenSteps);
+          if (finalSteps.some((step) => blockedDesignStep(step, ctx))) {
             yield { kind: 'tool', name: 'Antigravity' };
             return;
+          }
+          trackImageChildren(latestSteps);
+          const pending = [...imageChildren].filter((id) => !finishedChildren.has(id));
+          if (pending.length) {
+            const now = Date.now();
+            waitingForImagesSince ??= now;
+            const remaining = (ctx.designImage ? DESIGN_IMAGE_WAIT_MS : CHAT_IMAGE_WAIT_MS) -
+              (now - waitingForImagesSince);
+            const results = remaining > 0
+              ? await Promise.all(pending.map((id) => imageSubagentResult(ep, id, ctx.signal,
+                Math.min(IMAGE_POLL_TIMEOUT_MS, remaining), !!ctx.designImage)))
+              : pending.map(() => ({ kind: 'missing' as const }));
+            let receivedCompletion = false;
+            for (const [index, result] of results.entries()) {
+              const id = pending[index];
+              if (result.kind === 'complete') {
+                for (const artifact of result.media) media.set(artifact.path, artifact);
+                finishedChildren.add(id);
+                receivedCompletion = true;
+              } else if (result.kind === 'running') {
+                unavailableImagePolls.delete(id);
+              } else {
+                const attempts = (unavailableImagePolls.get(id) ?? 0) + 1;
+                unavailableImagePolls.set(id, attempts);
+                if (result.kind === 'missing' || attempts >= MAX_UNAVAILABLE_IMAGE_POLLS) {
+                  if (ctx.designImage) throw new ImageSubagentUnavailableError();
+                  finishedChildren.add(id);
+                }
+              }
+            }
+            if (pending.some((id) => !finishedChildren.has(id)) || receivedCompletion) {
+              // 子会话结果送达后，至少再确认两轮空闲，允许父会话收到回调后恢复运行。
+              if (receivedCompletion) {
+                sawRunning = false;
+                idlePolls = 0;
+              }
+              continue;
+            }
           }
           for (const st of finalSteps) {
             const reply = (st.plannerResponse?.modifiedResponse || st.plannerResponse?.response || '').trim();
@@ -298,7 +360,7 @@ export class AntigravityAdapter implements AgentAdapter {
           }
           const output = lastReply || '（Gemini 没有给出文字回复，请在 Antigravity 中查看完整对话）';
           completedNormally = true;
-          yield { kind: 'done', output, sessionId: conversationId };
+          yield { kind: 'done', output, sessionId: conversationId, ...(media.size ? { media: [...media.values()] } : {}) };
           return;
         }
       }
@@ -323,6 +385,13 @@ interface Conversation {
 interface Step {
   type: string;
   status: string;
+  userInput?: { userResponse?: string; items?: { text?: string }[] };
+  invokeSubagent?: {
+    subagents?: { typeName?: string }[];
+    results?: { conversationId?: string }[];
+  };
+  error?: { shortError?: string };
+  generateImage?: { modelName?: string; generatedMedia?: { uri?: string; mimeType?: string } };
   plannerResponse?: {
     response?: string;
     modifiedResponse?: string;
@@ -338,8 +407,78 @@ interface Step {
   };
 }
 
-function designToolStep(step: Step): boolean {
-  return Boolean(step.metadata?.toolCall || step.plannerResponse?.toolCalls?.length || step.requestedInteraction?.permission);
+function blockedDesignStep(step: Step, ctx: RunContext): boolean {
+  if (!ctx.textOnly && !ctx.designImage) return false;
+  if (step.requestedInteraction?.permission) return true;
+  const calls = [step.metadata?.toolCall, ...(step.plannerResponse?.toolCalls ?? [])].filter(Boolean);
+  if (!ctx.designImage) return calls.length > 0;
+  return calls.some((call) => call?.name !== 'invoke_subagent') ||
+    (step.type === 'CORTEX_STEP_TYPE_INVOKE_SUBAGENT' &&
+      !!step.invokeSubagent?.subagents?.some((agent) => agent.typeName !== 'image-generator'));
+}
+
+function imageSubagentIds(steps: Step[], resumedPrompt?: string): string[] {
+  const input = steps.findLastIndex((step) => step.type === 'CORTEX_STEP_TYPE_USER_INPUT');
+  if (resumedPrompt !== undefined) {
+    const userInput = steps[input]?.userInput;
+    if (userInput?.userResponse !== resumedPrompt && !userInput?.items?.some((item) => item.text === resumedPrompt)) return [];
+  }
+  return steps.slice(input + 1).flatMap((step) => {
+    if (step.type !== 'CORTEX_STEP_TYPE_INVOKE_SUBAGENT') return [];
+    const { subagents, results } = step.invokeSubagent ?? {};
+    return (results ?? []).flatMap(({ conversationId }, index) =>
+      conversationId && subagents?.[index]?.typeName === 'image-generator' ? [conversationId] : []);
+  });
+}
+
+export class ImageCapacityError extends Error {
+  constructor() {
+    super('Antigravity 生图服务返回 503（容量不足）');
+  }
+}
+
+export class ImageSubagentUnavailableError extends Error {
+  constructor() {
+    super('Antigravity 生图子会话不可用或未及时返回结果，请重试');
+  }
+}
+
+type ImageSubagentResult = { kind: 'complete'; media: AgentMediaArtifact[] } | { kind: 'running' | 'unavailable' | 'missing' };
+
+async function imageSubagentResult(ep: Endpoint, id: string, signal: AbortSignal,
+  timeoutMs: number, reportCapacity: boolean,
+): Promise<ImageSubagentResult> {
+  const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
+  try {
+    const child = await call<Conversation>(ep, 'GetConversation', { conversationId: id }, requestSignal);
+    const state = child.state?.runState;
+    if (state === 'RUN_STATE_RUNNING' || state === 'RUN_STATE_CANCELLING') return { kind: 'running' };
+    if (state !== 'RUN_STATE_IDLE') return { kind: 'unavailable' };
+    const { steps } = await callLanguageServer<{ steps?: Step[] }>(ep, 'GetCascadeTrajectorySteps', { cascadeId: id }, requestSignal);
+    const completed = steps?.filter((step) => step.type === 'CORTEX_STEP_TYPE_GENERATE_IMAGE' &&
+      ['CORTEX_STEP_STATUS_DONE', 'CORTEX_STEP_STATUS_ERROR'].includes(step.status)) ?? [];
+    if (!completed.length) return { kind: 'unavailable' }; // 子会话可能刚创建，尚未启动。
+    if (reportCapacity && completed.some((step) => step.status === 'CORTEX_STEP_STATUS_ERROR' &&
+        /\b503\b/i.test(step.error?.shortError ?? ''))) {
+      throw new ImageCapacityError();
+    }
+    const media = completed.flatMap((step): AgentMediaArtifact[] => {
+      if (step.status !== 'CORTEX_STEP_STATUS_DONE') return [];
+      const { modelName, generatedMedia } = step.generateImage ?? {};
+      if (!generatedMedia?.uri) return [];
+      try {
+        return [{ kind: 'image', path: fileURLToPath(generatedMedia.uri), uri: generatedMedia.uri,
+          mimeType: generatedMedia.mimeType, model: modelName }];
+      } catch {
+        return [];
+      }
+    });
+    return { kind: 'complete', media };
+  } catch (error) {
+    if (error instanceof ImageCapacityError) throw error;
+    signal.throwIfAborted();
+    return { kind: error instanceof Error && /HTTP 404|NOT_FOUND/i.test(error.message) ? 'missing' : 'unavailable' };
+  }
 }
 
 /** 对话的步骤（即完整记录）：LanguageServerService/GetCascadeTrajectorySteps */

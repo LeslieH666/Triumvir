@@ -63,7 +63,15 @@ export type AgentEvent =
   | { kind: 'tool'; name: string; detail?: string }
   | { kind: 'status'; text: string }
   | { kind: 'error'; text: string }
-  | { kind: 'done'; output: string; sessionId?: string };
+  | { kind: 'done'; output: string; sessionId?: string; media?: AgentMediaArtifact[] };
+
+export interface AgentMediaArtifact {
+  kind: 'image';
+  uri: string;
+  path: string;
+  mimeType?: string;
+  model?: string;
+}
 
 export interface TaskSpec {
   prompt: string;

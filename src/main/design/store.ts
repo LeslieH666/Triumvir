@@ -1,21 +1,24 @@
 import { randomUUID } from 'node:crypto';
 import { constants, existsSync } from 'node:fs';
-import { copyFile, mkdir, readFile, readdir, rename, rm, stat } from 'node:fs/promises';
+import { copyFile, mkdir, open, readFile, readdir, rename, rm, stat } from 'node:fs/promises';
 import { extname, isAbsolute, join } from 'node:path';
 import { applyPatch } from '@shared/design/patch';
 import { DESIGN_PROJECT_SCHEMA_VERSION, type AssetRef, type DesignProject, type DesignProjectSummary, type Patch } from '@shared/design/types';
 import { writeJsonAtomic } from '../util/fsAtomic';
 import { DesignFailure } from './errors';
-import { patchSchema, projectSchema } from './schema';
+import { assertBitmap, imageBytes, MAX_ASSET_BYTES, type RasterImage } from './image-bytes';
+import { assertEmbeddedBitmapSizes } from './image-svg';
+import { MAX_LAYER_PROMPT, MAX_LAYER_SVG, patchSchema, projectSchema } from './schema';
 
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
-const MAX_ASSET_BYTES = 20 * 1024 * 1024;
 const IMAGE_TYPES: Record<string, string> = {
   '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp',
   '.gif': 'image/gif', '.avif': 'image/avif', '.bmp': 'image/bmp', '.svg': 'image/svg+xml',
 };
 type Migration = (document: Record<string, unknown>) => Record<string, unknown>;
-const migrations: ReadonlyMap<number, Migration> = new Map();
+const migrations: ReadonlyMap<number, Migration> = new Map([
+  [1, (document) => ({ ...document, schemaVersion: 2 })],
+]);
 
 function assetFilename(asset: AssetRef): string | undefined {
   const extension = extname(asset.file).toLowerCase();
@@ -30,6 +33,12 @@ function parseProject(document: unknown, code: string): DesignProject {
   if (!parsed.success) {
     const field = parsed.error.issues[0]?.path.join('.') || '根节点';
     throw new DesignFailure(code, `设计项目数据无效（${field}）`);
+  }
+  for (const card of parsed.data.cards) {
+    if (card.kind !== 'image') continue;
+    for (const layer of card.composition.layers) {
+      if (layer.kind === 'svg') assertEmbeddedBitmapSizes(layer.svg);
+    }
   }
   return parsed.data;
 }
@@ -146,6 +155,41 @@ export class DesignStore {
     });
   }
 
+  commitImages(id: string, images: RasterImage[], mutate: (project: DesignProject, assets: AssetRef[]) => DesignProject,
+    signal: AbortSignal,
+  ): Promise<{ project: DesignProject; assets: AssetRef[] }> {
+    const dir = this.directory(id);
+    const assets = images.map(({ bytes }) => {
+      const image = imageBytes(bytes);
+      const id = randomUUID();
+      return { id, mime: image.mime, file: join('assets', `${id}.${image.extension}`) };
+    });
+    return this.serial(id, async () => {
+      const current = await this.open(id);
+      signal.throwIfAborted();
+      const next = this.nextRevision(current, mutate(current, assets));
+      const written: string[] = [];
+      try {
+        for (const [index, asset] of assets.entries()) {
+          const path = join(dir, asset.file);
+          const handle = await open(path, 'wx');
+          written.push(path);
+          try {
+            await handle.writeFile(images[index].bytes, { signal });
+          } finally {
+            await handle.close();
+          }
+        }
+        signal.throwIfAborted();
+        this.persist(dir, next);
+        return { project: next, assets };
+      } catch (error) {
+        await Promise.allSettled(written.map((path) => rm(path, { force: true })));
+        throw error;
+      }
+    });
+  }
+
   save(id: string, baseRev: number, patch: Patch): Promise<DesignProject> {
     return this.update(id, (current) => {
       assertRev(current, baseRev);
@@ -194,6 +238,9 @@ export class DesignStore {
         await mkdir(join(dir, 'assets'), { recursive: true });
         await copyFile(source, temp, constants.COPYFILE_EXCL);
         if ((await stat(temp)).size > MAX_ASSET_BYTES) throw new DesignFailure('INVALID_ASSET', '请选择不超过 20 MB 的图片');
+        const bytes = await readFile(temp);
+        if (mime === 'image/svg+xml') assertEmbeddedBitmapSizes(bytes.toString('utf8'));
+        else assertBitmap(bytes, mime);
         await rename(temp, dest);
         return asset;
       } catch (error) {
@@ -210,13 +257,36 @@ export class DesignStore {
     if (!asset || !filename) {
       throw new DesignFailure('NOT_FOUND', '找不到该设计素材');
     }
-    const contents = await readFile(join(this.directory(id), 'assets', filename));
+    const path = join(this.directory(id), 'assets', filename);
+    if ((await stat(path)).size > MAX_ASSET_BYTES) throw new DesignFailure('INVALID_ASSET', '请选择不超过 20 MB 的图片');
+    const contents = await readFile(path);
+    const mime = IMAGE_TYPES[extname(filename)];
+    if (mime === 'image/svg+xml') assertEmbeddedBitmapSizes(contents.toString('utf8'));
+    else assertBitmap(contents, mime);
     // Renderer 只把素材 URL 用作 <img> 的 src（SVG 的图像模式禁用脚本）。
-    return `data:${IMAGE_TYPES[extname(filename)]};base64,${contents.toString('base64')}`;
+    return `data:${mime};base64,${contents.toString('base64')}`;
   }
 
   private nextRevision(current: DesignProject, next: DesignProject): DesignProject {
-    return parseProject({ ...next, id: current.id, schemaVersion: current.schemaVersion,
+    const validated = parseProject({ ...next, id: current.id, schemaVersion: current.schemaVersion,
       createdAt: current.createdAt, updatedAt: Date.now(), rev: current.rev + 1 }, 'INVALID_PROJECT');
+    // 已落盘的早期 P2 图层可继续读取和保存；限制新增内容和实际修改。
+    const previousCards = new Map(current.cards.map((card) => [card.id, card]));
+    const sourceIds = new Map(validated.edges.map(({ to, from }) => [to, from]));
+    for (const card of validated.cards) {
+      if (card.kind !== 'image') continue;
+      const sourceId = sourceIds.get(card.id);
+      const previous = previousCards.get(card.id) ?? (sourceId ? previousCards.get(sourceId) : undefined);
+      for (const layer of card.composition.layers) {
+        const old = previous?.kind === 'image' && previous.composition.layers.find((item) => item.id === layer.id);
+        if (layer.kind === 'ai' && layer.prompt.length > MAX_LAYER_PROMPT && !(old && old.kind === 'ai' && old.prompt === layer.prompt)) {
+          throw new DesignFailure('INVALID_PROJECT', `AI 图层意图不能超过 ${MAX_LAYER_PROMPT} 个字符`);
+        }
+        if (layer.kind === 'svg' && layer.svg.length > MAX_LAYER_SVG && !(old && old.kind === 'svg' && old.svg === layer.svg)) {
+          throw new DesignFailure('INVALID_PROJECT', `SVG 图层源码不能超过 ${MAX_LAYER_SVG} 个字符`);
+        }
+      }
+    }
+    return validated;
   }
 }

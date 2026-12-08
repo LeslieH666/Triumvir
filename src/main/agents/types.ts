@@ -25,6 +25,8 @@ export interface RunContext {
   skipPreamble?: boolean;
   /** 设计规格生成专用：使用独立的纯文本会话，不挂载平台 MCP。 */
   textOnly?: boolean;
+  /** 独立设计生图会话；仅允许订阅内置生图能力。 */
+  designImage?: { referencePaths: string[] };
   /** 远程执行专用：任务唯一键、工作区锁归属者、已落盘序号回调、权限远端同步与任务结束通知 */
   remoteRunKey?: string;
   remoteLockOwner?: string;
