@@ -689,7 +689,12 @@ export function App(): React.JSX.Element {
       {/* 工作视图在组件库 / 设置打开时保持挂载（只用样式隐藏），输入框草稿、附件、滚动位置都原样保留 */}
       {designMounted && (
         <main className="design-main work-main" data-view-hidden={overlay || workView !== 'design' ? '' : undefined}>
-          <DesignView active={workView === 'design' && !overlay} sideCollapsed={designSideCollapsed} footer={inDesign ? sidebarFoot : undefined} />
+          <DesignView
+            active={workView === 'design' && !overlay}
+            sideCollapsed={designSideCollapsed}
+            footer={inDesign ? sidebarFoot : undefined}
+            onOpenApiSettings={() => openSettings('imageApi')}
+          />
         </main>
       )}
       {baseView === 'chat' ? (

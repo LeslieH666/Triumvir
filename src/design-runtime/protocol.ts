@@ -5,7 +5,7 @@
  * 注意：renderer 只能从这里 import type；运行时代码不能被主界面引用，否则构建会拆出共享 chunk，
  * preview 脚本就不再是自包含的普通脚本。iframe → 应用方向的校验在 renderer/design/previewMessages.ts。
  */
-import type { DesignSpec, ImageComposition, ImageRect, MockData } from '@shared/design/types';
+import type { DesignSpec, ImageComposition, ImageRect, MockData, VideoFormat, VideoShot } from '@shared/design/types';
 
 export interface RenderMessage {
   type: 'render';
@@ -48,7 +48,21 @@ export interface ExportImageMessage {
   format: 'svg' | 'png';
 }
 
-export type ParentMessage = RenderMessage | RenderImageMessage | ExportImageMessage;
+/**
+ * 父 → 子：渲染视频镜头的某一帧（虚拟时钟，确定性）。playing 时从 frame 开始在镜头内循环播放，每帧回传 video-frame。
+ * overlays 省略或 true 时画字幕 / 文字 / 图表；镜头 clip 与静帧不含叠加层（主进程渲染时传 false）。
+ */
+export interface RenderVideoMessage {
+  type: 'render-video';
+  format: VideoFormat;
+  shot: VideoShot;
+  assets: Record<string, string | Blob>;
+  frame: number;
+  playing?: boolean;
+  overlays?: boolean;
+}
+
+export type ParentMessage = RenderMessage | RenderImageMessage | ExportImageMessage | RenderVideoMessage;
 
 export type PreviewMessage =
   | { type: 'ready' }
@@ -59,7 +73,9 @@ export type PreviewMessage =
   /** 点选图层；点到空白处为 null。坐标单位均为构图像素 */
   | { type: 'pick-layer'; layerId: string | null }
   | { type: 'region'; layerId: string; rect: ImageRect }
-  | { type: 'export-result'; requestId: string; format: 'svg' | 'png'; data?: string; error?: string };
+  | { type: 'export-result'; requestId: string; format: 'svg' | 'png'; data?: string; error?: string }
+  /** 视频镜头已绘制到某帧（frames 为镜头总帧数） */
+  | { type: 'video-frame'; shotId: string; frame: number; frames: number; playing: boolean };
 
 export interface DesignBoot {
   spec?: DesignSpec;
@@ -67,6 +83,11 @@ export interface DesignBoot {
   pageId?: string;
   /** 图片：主进程在隔离窗口里按原尺寸渲染，再调用 window.__DESIGN_IMAGE__ 取得 SVG / PNG */
   image?: { composition: ImageComposition; assets: Record<string, string> };
+  /**
+   * 视频：主进程在隐藏窗口里渲染单个镜头，等 window.__DESIGN_VIDEO__.ready 后逐帧 seek(frame) 再取像素。
+   * overlays 默认 false（clip / 静帧不含叠加层，叠加层在合成时用 overlaySvg 画）；frame 为 ready 时所在帧，默认 0。
+   */
+  video?: { format: VideoFormat; shot: VideoShot; assets?: Record<string, string>; frame?: number; overlays?: boolean };
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object';
@@ -89,6 +110,18 @@ export function isRenderImageMessage(d: unknown): d is RenderImageMessage {
 
 export function isExportImageMessage(d: unknown): d is ExportImageMessage {
   return isObj(d) && d.type === 'export-image' && typeof d.requestId === 'string' && (d.format === 'svg' || d.format === 'png');
+}
+
+const ASPECTS = new Set(['16:9', '9:16']);
+
+export function isRenderVideoMessage(d: unknown): d is RenderVideoMessage {
+  if (!isObj(d) || d.type !== 'render-video' || !isObj(d.format) || !isObj(d.shot) || !isObj(d.assets)) return false;
+  if (!ASPECTS.has(d.format.aspectRatio as string) || d.format.fps !== 30) return false;
+  const s = d.shot as Record<string, unknown>;
+  if (typeof s.id !== 'string' || (s.kind !== 'code' && s.kind !== 'ai') || typeof s.durationFrames !== 'number' || !Array.isArray(s.overlays)) return false;
+  if (typeof d.frame !== 'number' || !Number.isFinite(d.frame)) return false;
+  if (d.playing !== undefined && typeof d.playing !== 'boolean') return false;
+  return d.overlays === undefined || typeof d.overlays === 'boolean';
 }
 
 export { isRect as isImageRect };

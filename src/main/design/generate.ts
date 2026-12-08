@@ -18,6 +18,7 @@ import { jsonResponse, systemPrompt } from './prompts';
 import { briefResponseSchema, opSchema, patchSchema } from './schema';
 import { ImageGenerator, isImageOperation } from './image-generate';
 import { assertRev, DesignStore } from './store';
+import { isVideoOperation, VideoGenerator, type TextJob } from './video-generate';
 
 const MODEL: Record<AgentId, { strong: string; light: string; provider: DesignRoute['provider'] }> = {
   claude: { strong: 'opus', light: 'haiku', provider: 'anthropic' },
@@ -34,13 +35,7 @@ const DEFAULT_BRIEF_ROUTE: DesignRoute = { agent: 'claude', provider: 'anthropic
 
 type Send = (progress: DesignProgress) => void;
 type Product = { brief: DesignBrief; mockData: MockData } | { specs: DesignSpec[] };
-interface Job {
-  route: DesignRoute;
-  prompt: string;
-  prefix: string;
-  outputTokens: number;
-  parse: (response: unknown) => Product;
-}
+type Job = TextJob<Product>;
 
 function parseSpec(value: unknown): DesignSpec {
   const result = validateSpec(value);
@@ -85,13 +80,27 @@ function overlappingPaths(a: string, b: string): boolean {
   return a === b || a.startsWith(b + '/') || b.startsWith(a + '/');
 }
 
-function routeForPrompt(job: Job, prompt = job.prompt): DesignRoute {
+function routeForPrompt(job: TextJob<unknown>, prompt = job.prompt): DesignRoute {
   if (job.route.agent !== 'antigravity') return job.route;
   const model = antigravityTextModel(job.route.model, job.prefix + '\n\n' + prompt);
   return { ...job.route, model };
 }
 
+function estimateText(job: TextJob<unknown>): DesignEstimate {
+  assertRoute(job.route);
+  const route = routeForPrompt(job);
+  const modelHint = route.model !== job.route.model ? '；提示词过长，将使用 Antigravity 的默认模型' : '';
+  const agentHint = job.route.agent === 'antigravity'
+    ? '；Antigravity 无法关闭工具，若触发工具调用将自动停止'
+    : job.route.agent === 'codex' ? '；已禁用命令工具并启用只读沙箱，CLI 仍可能暴露文件补丁入口' : '';
+  return {
+    route, inputTokens: estimateTokens(job.prefix + '\n\n' + job.prompt),
+    outputTokens: job.outputTokens, quotaHint: `走订阅通道，厂商未提供 token 与额度的精确换算${agentHint}${modelHint}`,
+  };
+}
+
 export class DesignGenerator {
+  private disposed = false;
   private readonly tasks = new Map<string, AbortController>();
 
   constructor(private readonly store: DesignStore, private readonly userData: string,
@@ -99,29 +108,22 @@ export class DesignGenerator {
     private readonly briefRoute: DesignRoute | (() => Promise<DesignRoute>) = DEFAULT_BRIEF_ROUTE,
     private readonly repairOutput = true,
     private readonly images = new ImageGenerator(store, userData, adapters),
+    private readonly videos = new VideoGenerator(store),
   ) {}
 
   async estimate(id: string, operation: DesignOp): Promise<DesignEstimate[]> {
     const project = await this.store.open(id);
     if (isImageOperation(operation)) return this.images.estimate(project, operation);
+    if (isVideoOperation(operation)) return this.videos.estimate(project, operation,
+      (job) => estimateText(this.videoTextModel(job, operation.kind === 'video-diverge')));
     const op = this.parseOp(operation as UiDesignOp);
     const { jobs } = await this.prepare(project, op);
-    return jobs.map((job) => {
-      assertRoute(job.route);
-      const route = routeForPrompt(job);
-      const modelHint = route.model !== job.route.model ? '；提示词过长，将使用 Antigravity 的默认模型' : '';
-      const agentHint = job.route.agent === 'antigravity'
-        ? '；Antigravity 无法关闭工具，若触发工具调用将自动停止'
-        : job.route.agent === 'codex' ? '；已禁用命令工具并启用只读沙箱，CLI 仍可能暴露文件补丁入口' : '';
-      return {
-        route, inputTokens: estimateTokens(job.prefix + '\n\n' + job.prompt),
-        outputTokens: job.outputTokens, quotaHint: `走订阅通道，厂商未提供 token 与额度的精确换算${agentHint}${modelHint}`,
-      };
-    });
+    return jobs.map(estimateText);
   }
 
   async generate(id: string, operation: DesignOp, baseRev: number, send: Send, confirmedToken?: string): Promise<{ taskId: string }> {
     const project = await this.store.open(id);
+    this.assertRunning();
     if (isImageOperation(operation)) {
       const work = this.images.authorize(project, operation, baseRev, confirmedToken);
       assertRev(project, baseRev);
@@ -132,9 +134,23 @@ export class DesignGenerator {
         .finally(() => this.tasks.delete(taskId)));
       return { taskId };
     }
+    if (isVideoOperation(operation)) {
+      const work = this.videos.authorize(project, operation, baseRev, confirmedToken);
+      assertRev(project, baseRev);
+      const taskId = randomUUID();
+      const controller = new AbortController();
+      const strong = operation.kind === 'video-diverge';
+      this.tasks.set(taskId, controller);
+      setImmediate(() => void this.videos.run(taskId, project, work, controller.signal, send,
+        (job, signal, started) => this.ask(this.videoTextModel(job, strong), signal, started),
+        (job) => estimateText(this.videoTextModel(job, strong)),
+      ).finally(() => this.tasks.delete(taskId)));
+      return { taskId };
+    }
     assertRev(project, baseRev);
     const op = this.parseOp(operation as UiDesignOp);
     const { jobs, parent } = await this.prepare(project, op);
+    this.assertRunning();
     if (jobs.every((job) => job.route.channel === 'api')) throw new DesignFailure('NOT_IMPLEMENTED', API_UNAVAILABLE);
     const taskId = randomUUID();
     const controller = new AbortController();
@@ -152,7 +168,12 @@ export class DesignGenerator {
   }
 
   dispose(): void {
+    this.disposed = true;
     for (const task of this.tasks.values()) task.abort();
+  }
+
+  private assertRunning(): void {
+    if (this.disposed) throw new DesignFailure('CANCELLED', '应用正在退出');
   }
 
   private parseOp(operation: UiDesignOp): UiDesignOp {
@@ -234,7 +255,11 @@ export class DesignGenerator {
     })] };
   }
 
-  private async ask(job: Job, signal: AbortSignal, onRoute: (route: DesignRoute) => void): Promise<Product> {
+  private videoTextModel<T>(job: TextJob<T>, strong: boolean): TextJob<T> {
+    return { ...job, route: modelRoute(job.route, strong ? 'diverge' : 'refine') };
+  }
+
+  private async ask<T>(job: TextJob<T>, signal: AbortSignal, onRoute: (route: DesignRoute) => void): Promise<T> {
     const root = join(this.userData, 'design-sessions');
     await mkdir(root, { recursive: true });
     const cwd = await mkdtemp(join(root, 'session-'));

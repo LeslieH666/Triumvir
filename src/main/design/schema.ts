@@ -78,6 +78,78 @@ export const imageOpSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('image-redo-layer'), parentCardId: id, layerId: id, description, route: routeSchema }),
   z.strictObject({ kind: z.literal('image-inpaint'), parentCardId: id, layerId: id, description, route: routeSchema, region: regionSchema }),
 ]);
+const videoArtifact = z.strictObject({ assetId: id, sourceHash: z.string().regex(/^[0-9a-f]{64}$/) });
+const frame = z.number().int().min(0).max(450);
+const videoOverlayBase = {
+  id, startFrame: frame, endFrame: frame,
+  x: z.number().int().nonnegative(), y: z.number().int().nonnegative(), width: dimension, height: dimension,
+  color: hex,
+};
+const videoOverlay = z.discriminatedUnion('kind', [
+  z.strictObject({
+    ...videoOverlayBase, kind: z.literal(['subtitle', 'text']), text: z.string().min(1).max(2000),
+    fontSize: z.number().int().min(1).max(400), align: z.enum(['left', 'center', 'right']).optional(),
+  }),
+  z.strictObject({
+    ...videoOverlayBase, kind: z.literal('chart'), chart: z.enum(['bar', 'line']),
+    points: z.array(z.strictObject({ label: z.string().max(120), value: z.number() })).min(1).max(100),
+  }),
+]);
+const videoShotBase = {
+  id, name: z.string().trim().min(1).max(160), durationFrames: frame.min(1), overlays: z.array(videoOverlay).max(32),
+  transitionToNext: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('cut') }),
+    z.strictObject({ kind: z.literal('crossfade'), durationFrames: z.number().int().min(1).max(60) }),
+  ]).optional(),
+  poster: videoArtifact.optional(), clip: videoArtifact.optional(),
+};
+export const videoShotSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    ...videoShotBase, kind: z.literal('code'), html: z.string().min(1).max(64_000), css: z.string().max(64_000),
+  }),
+  z.strictObject({
+    ...videoShotBase, kind: z.literal('ai'), durationFrames: frame.min(90).multipleOf(30),
+    prompt: description, referenceAssetIds: z.array(id).max(6),
+  }),
+]);
+const videoFormat = z.strictObject({ aspectRatio: z.enum(['16:9', '9:16']), fps: z.literal(30) });
+const subscriptionRoute = routeSchema.extend({ channel: z.literal('subscription') });
+const geminiVideoRoute = routeSchema.extend({
+  channel: z.literal('api'), provider: z.literal('google'), agent: z.literal('antigravity'),
+  model: z.literal('gemini-omni-1.2-flash').optional(),
+});
+export const videoOpSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('video-diverge'), prompt: description, format: videoFormat, routes: z.array(subscriptionRoute).min(1).max(3) }),
+  z.strictObject({ kind: z.literal('video-redo-shot'), cardId: id, shotId: id, description, route: subscriptionRoute }),
+  z.strictObject({ kind: z.literal('video-render-shot'), cardId: id, shotId: id, route: geminiVideoRoute.optional() }),
+  z.strictObject({ kind: z.literal('video-compose'), cardId: id }),
+]);
+export const videoTimelineSchema = videoFormat.extend({ shots: z.array(videoShotSchema).min(1).max(12) }).superRefine(({ aspectRatio, shots }, ctx) => {
+  if (new Set(shots.map(({ id }) => id)).size !== shots.length) {
+    ctx.addIssue({ code: 'custom', path: ['shots'], message: '镜头 ID 重复' });
+  }
+  const [width, height] = aspectRatio === '16:9' ? [1280, 720] : [720, 1280];
+  let incoming = 0;
+  for (const [index, shot] of shots.entries()) {
+    const path = ['shots', index] as const;
+    const transition = shot.transitionToNext;
+    const outgoing = transition?.kind === 'crossfade' ? transition.durationFrames : 0;
+    if (incoming + outgoing >= shot.durationFrames || (outgoing && !shots[index + 1])) {
+      ctx.addIssue({ code: 'custom', path: [...path, 'transitionToNext'], message: '转场必须连接相邻镜头，且重叠帧数之和小于镜头长度' });
+    }
+    incoming = outgoing;
+    if (new Set(shot.overlays.map(({ id }) => id)).size !== shot.overlays.length) {
+      ctx.addIssue({ code: 'custom', path: [...path, 'overlays'], message: '叠加层 ID 重复' });
+    }
+    for (const [overlayIndex, overlay] of shot.overlays.entries()) {
+      if (overlay.startFrame >= overlay.endFrame || overlay.endFrame > shot.durationFrames ||
+          overlay.x + overlay.width > width || overlay.y + overlay.height > height) {
+        ctx.addIssue({ code: 'custom', path: [...path, 'overlays', overlayIndex], message: '叠加层超出镜头帧区间或画布' });
+      }
+    }
+  }
+});
+
 const card = z.discriminatedUnion('kind', [
   z.strictObject({
     ...cardBase, kind: z.literal('candidate'), spec: designSpecSchema, route: routeSchema.optional(),
@@ -91,6 +163,10 @@ const card = z.discriminatedUnion('kind', [
     ...cardBase, kind: z.literal('image'), name: z.string().trim().min(1), route: routeSchema.optional(),
     origin: z.enum(['diverge', 'redo-layer', 'inpaint', 'local']),
     composition: imageCompositionSchema,
+  }),
+  z.strictObject({
+    ...cardBase, kind: z.literal('video'), name: z.string().trim().min(1), route: routeSchema.optional(),
+    origin: z.enum(['diverge', 'local']), timeline: videoTimelineSchema, composition: videoArtifact.optional(),
   }),
 ]);
 
@@ -106,13 +182,33 @@ export const projectSchema = z.strictObject({
       ctx.addIssue({ code: 'custom', path: [key], message: 'ID 重复' });
     }
   }
-  const assets = new Set(project.assets.map((item) => item.id));
+  const assets = new Map(project.assets.map(({ id, mime }) => [id, mime]));
+  const isVideo = (id: string): boolean => ['video/mp4', 'video/webm'].includes(assets.get(id) ?? '');
+  const isImage = (id: string): boolean => assets.get(id)?.startsWith('image/') ?? false;
   for (const [cardIndex, card] of project.cards.entries()) {
+    if (card.kind === 'video') {
+      const path = ['cards', cardIndex] as const;
+      if (card.composition && !isVideo(card.composition.assetId)) {
+        ctx.addIssue({ code: 'custom', path: [...path, 'composition'], message: '整片产物必须引用项目内的视频资产' });
+      }
+      for (const [shotIndex, shot] of card.timeline.shots.entries()) {
+        const shotPath = [...path, 'timeline', 'shots', shotIndex];
+        if (shot.clip && !isVideo(shot.clip.assetId)) {
+          ctx.addIssue({ code: 'custom', path: [...shotPath, 'clip'], message: '镜头产物必须引用项目内的视频资产' });
+        }
+        if (shot.poster && !isImage(shot.poster.assetId)) {
+          ctx.addIssue({ code: 'custom', path: [...shotPath, 'poster'], message: '静帧必须引用项目内的图片资产' });
+        }
+        if (shot.kind === 'ai' && shot.referenceAssetIds.some((id) => !isImage(id))) {
+          ctx.addIssue({ code: 'custom', path: [...shotPath, 'referenceAssetIds'], message: '参考图必须引用项目内的图片资产' });
+        }
+      }
+    }
     if (card.kind !== 'image') continue;
     for (const [layerIndex, layer] of card.composition.layers.entries()) {
       const refs = layer.kind === 'image' ? [layer.assetId] : layer.kind === 'ai'
         ? [...layer.referenceAssetIds, ...(layer.resultAssetId ? [layer.resultAssetId] : [])] : [];
-      if (refs.some((ref) => !assets.has(ref))) {
+      if (refs.some((ref) => !isImage(ref))) {
         ctx.addIssue({ code: 'custom', path: ['cards', cardIndex, 'composition', 'layers', layerIndex], message: '图层引用了未登记的资产' });
       }
     }

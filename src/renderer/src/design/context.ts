@@ -19,13 +19,22 @@ export interface ImageTarget {
   region?: ImageRect | null;
 }
 
-export type GenMedia = 'ui' | 'image';
+export type GenMedia = 'ui' | 'image' | 'video';
 export type ImageGenMode = 'diverge' | 'redo' | 'inpaint';
+export type VideoGenMode = 'diverge' | 'redo';
+
+/** 视频卡片里选中的镜头（时间轴面板与「重做镜头」的目标） */
+export interface VideoTarget {
+  cardId: string;
+  shotId: string;
+}
 
 /** 生成操作坞的媒介与图片模式：图层面板的「重做」「局部重绘」入口会切换它 */
 export interface GenState {
   media: GenMedia;
   imageMode: ImageGenMode;
+  /** 省略为 diverge */
+  videoMode?: VideoGenMode;
 }
 
 export interface DesignCtxValue {
@@ -41,6 +50,10 @@ export interface DesignCtxValue {
   setImageTool(t: ImageTool): void;
   gen: GenState;
   setGen(g: Partial<GenState>): void;
+  videoTarget?: VideoTarget | null;
+  setVideoTarget?(t: VideoTarget | null): void;
+  /** 打开设置页的「图片 API」（填写 Gemini Key）；嵌在 App 里时才有 */
+  openApiSettings?(): void;
 }
 
 export const DesignCtx = createContext<DesignCtxValue | null>(null);

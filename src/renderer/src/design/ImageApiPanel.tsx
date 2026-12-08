@@ -6,11 +6,11 @@
 import { useEffect, useState } from 'react';
 import type { ImageApiConfig, ImageApiProvider } from '@shared/design/types';
 import { Banner, Button, Pill, Section } from '../ui';
-import { designApi } from './api';
+import { designApi, IMAGE_API_CONFIG_CHANGED } from './api';
 
 const PROVIDERS: { id: ImageApiProvider; label: string; hint: string; placeholder: string }[] = [
   { id: 'openai', label: 'OpenAI 图像 API', hint: '用于图片生成与局部重绘（支持原生 mask）；支持模型：gpt-image-2.6-flare、gpt-image-2.6-sunburst', placeholder: '如 gpt-image-2.6-flare' },
-  { id: 'google', label: 'Gemini API', hint: '用于图片生成与局部重绘；支持模型：gemini-nano-banana-2.1', placeholder: '如 gemini-nano-banana-2.1' },
+  { id: 'google', label: 'Gemini API', hint: '用于图片生成与局部重绘（支持模型：gemini-nano-banana-2.1），同时用于 AI 视频镜头生成（AI 视频只能走 API 按量付费，模型 gemini-omni-1.2-flash，每次渲染前均需确认报价）', placeholder: '如 gemini-nano-banana-2.1' },
 ];
 
 function ProviderRow({
@@ -38,6 +38,7 @@ function ProviderRow({
       if (!r.ok) return setError(r.error.message);
       setKey('');
       onSaved(r.value);
+      window.dispatchEvent(new Event(IMAGE_API_CONFIG_CHANGED));
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -117,7 +118,7 @@ export function ImageApiPanel(): React.JSX.Element {
   return (
     <>
       <p className="muted small dz-api-intro">
-        设计中的图片默认走各家订阅通道（Codex、Antigravity），也可配置下方 API 按量付费。走 API 时每次生成前都会弹窗确认服务商、模型与预估费用，经你确认后才会扣费调用。
+        设计中的图片默认走各家订阅通道（Codex、Antigravity），也可配置下方 API 按量付费；AI 视频只能走 Gemini API 按量付费。所有 API 调用前都会弹窗确认服务商、模型与预估费用，经你确认后才会扣费发起。
       </p>
       {error && <Banner tone="warn">{error}</Banner>}
       {PROVIDERS.map((p) => (

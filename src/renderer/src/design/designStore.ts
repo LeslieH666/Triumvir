@@ -9,8 +9,19 @@
 import { useSyncExternalStore } from 'react';
 import { AGENT_LABELS } from '@shared/types';
 import { applyPatch, invertPatch } from '@shared/design/patch';
-import type { AssetRef, DesignError, DesignOp, DesignProgress, DesignProject, DesignProjectSummary, DesignRoute, Patch } from '@shared/design/types';
+import type {
+  AssetRef,
+  DesignError,
+  DesignOp,
+  DesignProgress,
+  DesignProject,
+  DesignProjectSummary,
+  DesignRoute,
+  Patch,
+  VideoProgressPhase,
+} from '@shared/design/types';
 import { designApi } from './api';
+import { rebasedVideoArtifactRemovals } from './videoOps';
 
 export interface UndoEntry {
   forward: Patch;
@@ -28,6 +39,10 @@ export interface TaskInfo {
   started: DesignRoute[];
   cards: number;
   errors: string[];
+  /** 视频任务的目标卡片 / 镜头（渲染、重做、合成） */
+  target?: { cardId: string; shotId?: string };
+  /** 最近一次 video-progress */
+  video?: { phase: VideoProgressPhase; cardId?: string; shotId?: string; progress?: { completed: number; total: number; unit: 'frame' | 'shot' } };
 }
 
 export interface DesignState {
@@ -291,8 +306,13 @@ async function merge(id: string, ops: Patch, attempt: number): Promise<void> {
   const server = r.value;
   try {
     const mine = applyPatch(server, ops);
-    const local = applyPatch(mine, pending);
-    set({ project: local });
+    const combined = [...ops, ...pending];
+    const local = applyPatch(server, combined);
+    const cleanup = rebasedVideoArtifactRemovals(server, local);
+    // Send replayed and queued edits together so a later explicit removal or restore keeps its order.
+    ops = [...combined, ...cleanup];
+    pending = [];
+    set({ project: applyPatch(local, cleanup) });
   } catch {
     pending = [];
     set({ project: server, undo: [], redo: [], error: '项目已在别处更新，部分本地修改无法合并，已同步为最新版本' });
@@ -328,9 +348,28 @@ export async function generate(op: DesignOp, confirmedToken?: string): Promise<G
     if (r.error.code !== PRICE_CONFIRMATION_REQUIRED) set({ error: r.error.message });
     return { ok: false, error: r.error };
   }
-  const t: TaskInfo = { taskId: r.value.taskId, kind: op.kind, status: 'running', started: [], cards: 0, errors: [] };
+  const t: TaskInfo = { taskId: r.value.taskId, kind: op.kind, status: 'running', started: [], cards: 0, errors: [], ...taskTarget(op) };
   set({ tasks: { ...state.tasks, [t.taskId]: t } });
   return { ok: true, taskId: t.taskId };
+}
+
+function taskTarget(op: DesignOp): Pick<TaskInfo, 'target'> {
+  switch (op.kind) {
+    case 'video-redo-shot':
+    case 'video-render-shot':
+      return { target: { cardId: op.cardId, shotId: op.shotId } };
+    case 'video-compose':
+      return { target: { cardId: op.cardId } };
+    default:
+      return {};
+  }
+}
+
+/** 某张视频卡片（可选：某个镜头）上正在运行的任务 */
+export function runningVideoTasks(tasks: Record<string, TaskInfo>, cardId: string, shotId?: string): TaskInfo[] {
+  return Object.values(tasks).filter(
+    (t) => t.status === 'running' && t.target?.cardId === cardId && (shotId === undefined || t.target.shotId === shotId),
+  );
 }
 
 export async function cancelTask(taskId: string): Promise<void> {
@@ -352,7 +391,10 @@ export function onProgress(e: DesignProgress): void {
     if (state.project?.id === e.projectId) set({ error: e.route ? `${AGENT_LABELS[e.route.agent]}：${e.error.message}` : e.error.message });
   }
   else if (e.type === 'done') updateTask(e.taskId, (t) => ({ status: t.errors.length && !t.cards ? 'error' : 'done' }));
-  else if (e.type === 'card' || e.type === 'image-card') updateTask(e.taskId, (t) => ({ cards: t.cards + 1 }));
+  else if (e.type === 'card' || e.type === 'image-card' || e.type === 'video-card') updateTask(e.taskId, (t) => ({ cards: t.cards + 1 }));
+  else if (e.type === 'video-progress') {
+    updateTask(e.taskId, () => ({ video: { phase: e.phase, cardId: e.cardId, shotId: e.shotId, progress: e.progress } }));
+  }
 
   const p = state.project;
   if (!p || p.id !== e.projectId) {
@@ -383,6 +425,14 @@ export function onProgress(e: DesignProgress): void {
         edges: hasEdge ? p.edges : [...p.edges, e.edge!],
         assets,
       },
+      library: mergeAssets(state.library ?? [], e.assets ?? []),
+    });
+  } else if (e.type === 'video-card') {
+    // 分镜新卡片追加；重做 / 渲染 / 合成按 ID 替换整张卡片（后端已写盘）
+    const i = p.cards.findIndex((c) => c.id === e.card.id);
+    const cards = i < 0 ? [...p.cards, e.card] : p.cards.map((c, k) => (k === i ? e.card : c));
+    set({
+      project: { ...p, rev: settled() ? Math.max(p.rev, e.rev) : p.rev, cards, assets: mergeAssets(p.assets, e.assets ?? []) },
       library: mergeAssets(state.library ?? [], e.assets ?? []),
     });
   } else if (e.type === 'brief') {

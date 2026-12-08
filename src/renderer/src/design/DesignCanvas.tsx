@@ -23,6 +23,7 @@ import { useDesignCtx } from './context';
 import { commit, flush, knownAssets, loadLibrary, setDesignError } from './designStore';
 import { hasAssetDrag, readAssetDrag } from './assetDrag';
 import { ImageCardNode } from './cards/ImageCard';
+import { VideoCardNode } from './cards/VideoCard';
 import { designApi } from './api';
 import { addReferencePatch, cardHeight, cardWidth, moveCardPatch } from './ops';
 import { CandidateCardNode } from './cards/CandidateCard';
@@ -36,6 +37,7 @@ const nodeTypes: NodeTypes = {
   component: ComponentCardNode,
   group: GroupNode,
   image: ImageCardNode,
+  video: VideoCardNode,
 } as NodeTypes;
 
 type CardNode = Node<{ card: DesignCard }>;
@@ -202,7 +204,7 @@ function Inner(): React.JSX.Element {
       {project.cards.length === 0 && (
         <div className="dz-empty">
           <div className="dz-empty-title">画布还是空的</div>
-          <div className="muted small">界面设计请先在左侧整理简报再「发散」；图片设计可直接切到底部「图片」输入需求，也可拖入参考图。</div>
+          <div className="muted small">界面设计请先在左侧整理简报再「发散」；图片、视频可直接切到底部「图片」「视频」输入需求，也可拖入参考图。</div>
         </div>
       )}
     </div>

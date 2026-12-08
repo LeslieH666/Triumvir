@@ -34,7 +34,7 @@
   border-bottom: 1px solid var(--border); background: var(--bg-app); flex: none;
 }
 .dz-redo svg { transform: scaleX(-1); }
-.dz-banner { position: absolute; top: 52px; left: 50%; transform: translateX(-50%); z-index: 6; max-width: min(640px, 90%); }
+.dz-banners { position: absolute; top: 52px; left: 50%; transform: translateX(-50%); z-index: 6; width: max-content; max-width: min(640px, 90%); display: flex; flex-direction: column; gap: 8px; }
 .dz-flow { position: relative; flex: 1; min-height: 0; background: var(--canvas-bg); }
 .dz-flow .react-flow__node { padding: 0; border: 0; background: transparent; box-shadow: none; }
 .dz-edge .react-flow__edge-path { stroke: var(--edge); stroke-width: 1.5; }
@@ -227,3 +227,94 @@ body[data-dz-asset-drag] .dz-preview iframe { pointer-events: none; }
 .dz-api-intro { margin: 0 0 var(--space-2); line-height: 1.6; }
 .dz-api-title { display: inline-flex; align-items: center; gap: 8px; }
 .dz-api-actions { display: flex; gap: 6px; }
+
+/* 视频卡片：分镜缩略条 */
+.dz-storyboard { list-style: none; margin: 0; padding: 10px; display: grid; gap: 6px; }
+.dz-shot {
+  display: flex; flex-direction: column; gap: 3px; width: 100%; padding: 0; border: 0; background: none;
+  font: inherit; color: inherit; text-align: left; cursor: pointer;
+}
+.dz-shot-frame {
+  position: relative; display: block; width: 100%; overflow: hidden; border-radius: var(--radius-sm);
+  background: #14161c; box-shadow: 0 0 0 1px var(--border);
+}
+.dz-shot.is-on .dz-shot-frame { box-shadow: 0 0 0 2px var(--accent); }
+.dz-shot:hover .dz-shot-frame { box-shadow: 0 0 0 1px var(--accent); }
+.dz-shot-img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; }
+.dz-shot-ph {
+  position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
+  color: #a0a6b2; font-size: 10px;
+}
+.dz-shot-ph.is-ai { background: repeating-linear-gradient(135deg, #1b1e26 0 8px, #20242d 8px 16px); color: #f0b45a; }
+.dz-shot-idx, .dz-shot-kind, .dz-shot-busy {
+  position: absolute; font-size: 10px; line-height: 16px; padding: 0 5px; border-radius: 4px;
+  background: rgba(0, 0, 0, 0.62); color: #fff;
+}
+.dz-shot-idx { left: 4px; top: 4px; }
+.dz-shot-kind { right: 4px; top: 4px; }
+.dz-shot-kind.is-ai { background: color-mix(in srgb, var(--warn) 85%, #000); }
+.dz-shot-busy { left: 4px; bottom: 4px; background: var(--accent); }
+.dz-shot-cap { display: flex; align-items: center; gap: 4px; font-size: var(--text-xs); color: var(--text-2); min-width: 0; }
+.dz-shot-name { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text); }
+.dz-shot-dur { font-family: var(--font-mono); flex: none; }
+.dz-shot-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--text-3); }
+.dz-shot-dot.is-clip { background: var(--ok); }
+.dz-shot-dot.is-poster { background: var(--accent); }
+.dz-video-foot { display: flex; align-items: center; gap: 8px; padding: 0 10px 10px; color: var(--text-2); }
+
+/* 时间轴面板（右侧，选中视频卡片时加宽） */
+.dz-panel.is-wide { width: 340px; }
+.dz-timeline { display: flex; flex-direction: column; gap: var(--space-3); }
+.dz-paid-notice { font-size: var(--text-sm); line-height: 1.5; }
+.dz-ribbon { display: flex; gap: 2px; height: 28px; margin-bottom: 8px; }
+.dz-ribbon-seg {
+  position: relative; flex-basis: 0; min-width: 14px; border: 0; border-radius: 4px; padding: 0 4px; overflow: hidden;
+  background: color-mix(in srgb, var(--accent) 22%, var(--bg-sunken)); color: var(--text); font: inherit; font-size: var(--text-xs);
+  cursor: pointer; text-align: left;
+}
+.dz-ribbon-seg.is-ai { background: color-mix(in srgb, var(--warn) 26%, var(--bg-sunken)); }
+.dz-ribbon-seg.is-on { box-shadow: inset 0 0 0 2px var(--accent); }
+.dz-ribbon-fade { position: absolute; right: 0; top: 0; bottom: 0; width: 10px; background: linear-gradient(90deg, transparent, var(--bg-card)); }
+.dz-shot-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.dz-shot-row {
+  display: flex; align-items: center; gap: 6px; padding: 4px 6px; border-radius: var(--radius-sm);
+  border: 1px solid transparent; cursor: pointer; font-size: var(--text-sm);
+}
+.dz-shot-row:hover { background: var(--bg-hover); }
+.dz-shot-row.is-selected { background: var(--bg-active); border-color: var(--accent); }
+.dz-shot-row:hover .dz-layer-ops, .dz-shot-row.is-selected .dz-layer-ops { opacity: 1; }
+.dz-shot-row-idx { width: 16px; flex: none; color: var(--text-3); font-size: var(--text-xs); text-align: right; }
+.dz-shot-row-dur { flex: none; font-family: var(--font-mono); font-size: var(--text-xs); color: var(--text-2); }
+.dz-shot-preview { position: relative; display: flex; flex-direction: column; gap: 6px; margin: 6px 0; }
+.dz-video-preview { border-radius: var(--radius-sm); background: #000; }
+.dz-video-el { display: block; width: 100%; border-radius: var(--radius-sm); background: #000; }
+.dz-key-hint {
+  display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-radius: var(--radius-sm); font-size: var(--text-sm);
+  background: color-mix(in srgb, var(--warn) 12%, transparent); color: var(--text);
+}
+.dz-key-hint span { flex: 1; min-width: 0; }
+.dz-scrub { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; }
+.dz-scrub input[type='range'] { flex: 1; min-width: 0; padding: 0; border: 0; box-shadow: none; accent-color: var(--accent); }
+.dz-shot-props { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; margin: 6px 0; }
+.dz-shot-props select { flex: 1; min-width: 0; height: 26px; padding: 1px 4px; font-size: var(--text-sm); }
+.dz-sec i { font-style: normal; color: var(--text-3); font-size: var(--text-xs); }
+.dz-subs { display: flex; flex-direction: column; gap: 6px; margin-top: var(--space-2); }
+.dz-sub-title { display: flex; align-items: center; font-weight: 600; font-size: var(--text-sm); }
+.dz-sub-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.dz-sub { display: flex; flex-direction: column; gap: 4px; padding: 6px; border-radius: var(--radius-sm); background: var(--bg-card); border: 1px solid var(--border); }
+.dz-sub-head { display: flex; align-items: center; gap: 6px; }
+.dz-sub textarea { resize: vertical; min-height: 40px; font: inherit; font-size: var(--text-sm); }
+.dz-film-status { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 4px; }
+.dz-progress { position: relative; height: 22px; border-radius: var(--radius-sm); background: var(--bg-sunken); overflow: hidden; margin: 6px 0; }
+.dz-progress i { position: absolute; left: 0; top: 0; bottom: 0; background: color-mix(in srgb, var(--accent) 35%, transparent); transition: width 0.3s; }
+.dz-progress i.is-indeterminate { animation: dz-indet 1.4s ease-in-out infinite; }
+.dz-progress span { position: relative; display: block; line-height: 22px; padding: 0 8px; color: var(--text); }
+@keyframes dz-indet { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
+
+/* 视频模式的操作坞 */
+.dz-video-paid {
+  display: flex; align-items: flex-start; gap: 6px; padding: 5px 8px; border-radius: var(--radius-sm); line-height: 1.5;
+  background: color-mix(in srgb, var(--warn) 12%, transparent); color: var(--text);
+}
+.dz-video-paid svg { flex: none; margin-top: 2px; color: var(--warn); }
+.dz-video-paid b { color: var(--warn); }

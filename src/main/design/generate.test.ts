@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { sampleSpec } from '@shared/design/test-fixture';
-import type { CandidateCard, UiDesignOp, DesignProgress, DesignRoute } from '@shared/design/types';
+import type { CandidateCard, DesignOp, UiDesignOp, DesignProgress, DesignRoute } from '@shared/design/types';
 import type { AgentId, TaskSpec } from '@shared/types';
 import * as antigravity from '../agents/antigravity';
 import type { AgentAdapter, RunContext } from '../agents/types';
@@ -39,7 +39,7 @@ function adapter(id: AgentId, run: (task: TaskSpec, ctx: RunContext) => string |
   };
 }
 
-function collect(generator: DesignGenerator, id: string, op: UiDesignOp, rev: number): Promise<DesignProgress[]> {
+function collect(generator: DesignGenerator, id: string, op: DesignOp, rev: number): Promise<DesignProgress[]> {
   return new Promise((resolve, reject) => {
     const events: DesignProgress[] = [];
     generator.generate(id, op, rev, (event) => {
@@ -48,6 +48,43 @@ function collect(generator: DesignGenerator, id: string, op: UiDesignOp, rev: nu
     }).catch(reject);
   });
 }
+
+it('视频发散隔离通道故障并修复 JSON，单镜头重做沿用 textOnly', async () => {
+  let project = await store.create('视频分镜');
+  const shot = { id: 'one', name: '标题', kind: 'code', durationFrames: 90, overlays: [], html: '<p>标题</p>', css: '' };
+  const nextShot = { ...shot, id: 'other', name: '结尾' };
+  const claude = vi.fn((_task: TaskSpec, ctx: RunContext) => {
+    expect(ctx.textOnly).toBe(true);
+    return JSON.stringify({ name: '分镜', shots: [shot, nextShot] });
+  }).mockReturnValueOnce('invalid json').mockReturnValueOnce(JSON.stringify({ name: '分镜', shots: [shot, nextShot] }))
+    .mockReturnValueOnce(JSON.stringify({ ...shot, id: 'ignored', name: '新标题' }));
+  const codex = vi.fn(() => { throw new Error('模拟订阅异常'); });
+  const generator = new DesignGenerator(store, dir, {
+    claude: adapter('claude', claude), codex: adapter('codex', codex), antigravity: adapter('antigravity', codex),
+  });
+  const events = await collect(generator, project.id, {
+    kind: 'video-diverge', prompt: '短片', format: { aspectRatio: '16:9', fps: 30 }, routes: [CLAUDE, CODEX],
+  }, project.rev);
+  expect(claude).toHaveBeenCalledTimes(2);
+  expect(claude.mock.calls[0][1].textOnly).toBe(true);
+  expect(claude.mock.calls[0][1].systemPromptAppend).toContain('.shot-root');
+  expect(claude.mock.calls[0][1].systemPromptAppend).toContain('body 和 :root 选择器不会命中');
+  expect(claude.mock.calls[1][0].prompt).toContain('请修正');
+  expect(codex).toHaveBeenCalledTimes(1);
+  expect(events.filter((event) => event.type === 'video-card')).toHaveLength(1);
+  expect(events.find((event) => event.type === 'error')).toMatchObject({ route: { agent: 'codex' } });
+  project = await store.open(project.id);
+  const [card] = project.cards;
+  const redo = await collect(generator, project.id, {
+    kind: 'video-redo-shot', cardId: card.id, shotId: 'one', description: '改标题', route: CLAUDE,
+  }, project.rev);
+  expect(redo).toContainEqual(expect.objectContaining({
+    type: 'video-card', card: expect.objectContaining({ id: card.id, timeline: expect.objectContaining({
+      shots: [{ ...shot, name: '新标题' }, nextShot],
+    }) }),
+  }));
+  expect((await store.open(project.id)).cards).toHaveLength(1);
+});
 
 it('Windows 上 Antigravity 超长提示词改走默认模型并如实显示通道', async () => {
   const select = antigravity.antigravityTextModel;

@@ -9,7 +9,9 @@ import { hasModKey } from '../platform';
 import { designApi } from './api';
 import { BriefPanel } from './BriefPanel';
 import { DesignCanvas } from './DesignCanvas';
-import { DesignCtx, ORIGIN_LABELS, routeLabel, type DesignCtxValue, type DesignTarget, type GenState, type ImageTarget } from './context';
+import { DesignCtx, ORIGIN_LABELS, routeLabel, type DesignCtxValue, type DesignTarget, type GenState, type ImageTarget, type VideoTarget } from './context';
+import { TimelinePanel } from './TimelinePanel';
+import { VIDEO_ORIGIN_LABELS, findVideo } from './videoOps';
 import { AssetLibrary } from './AssetLibrary';
 import { LayerPanel } from './LayerPanel';
 import type { ImageTool } from './previewMessages';
@@ -51,7 +53,7 @@ import {
   specPatch,
 } from './ops';
 
-const EXPORT_LABELS: Record<ExportFormat, string> = { html: 'HTML 原型', react: 'React 项目', png: 'PNG 图片', svg: 'SVG 图片' };
+const EXPORT_LABELS: Record<ExportFormat, string> = { html: 'HTML 原型', react: 'React 项目', png: 'PNG 图片', svg: 'SVG 图片', mp4: 'MP4 视频', webm: 'WebM 视频' };
 
 const typingIn = (t: EventTarget | null): boolean =>
   t instanceof HTMLElement && (t.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(t.tagName));
@@ -63,19 +65,23 @@ interface Props {
   sideCollapsed?: boolean;
   /** 设计项目栏底部：设置 · 更新 · 回收站（设计视图不显示对话历史栏，入口放到这里） */
   footer?: React.ReactNode;
+  /** 打开设置页的「图片 API」（AI 视频镜头复用其中的 Gemini Key） */
+  onOpenApiSettings?(): void;
 }
 
-export function DesignView({ active = true, sideCollapsed = false, footer }: Props): React.JSX.Element {
+export function DesignView({ active = true, sideCollapsed = false, footer, onOpenApiSettings }: Props): React.JSX.Element {
   const s = useDesign();
   const { project, list } = s;
   const [lastId, setLastId] = usePersisted<string>('design.lastProject', '');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [target, setTarget] = useState<DesignTarget | null>(null);
   const [mixFor, setMixFor] = useState<string | null>(null);
-  const [exported, setExported] = useState<{ dir: string; format: ExportFormat } | null>(null);
+  const [exportResult, setExported] = useState<{ projectId: string; dir: string; format: ExportFormat } | null>(null);
+  const exported = exportResult?.projectId === project?.id ? exportResult : null;
   const [imageTarget, setImageTarget] = useState<ImageTarget | null>(null);
   const [imageTool, setImageTool] = useState<ImageTool>('pick');
-  const [gen, setGenState] = useState<GenState>({ media: 'ui', imageMode: 'diverge' });
+  const [gen, setGenState] = useState<GenState>({ media: 'ui', imageMode: 'diverge', videoMode: 'diverge' });
+  const [videoTarget, setVideoTarget] = useState<VideoTarget | null>(null);
 
   useEffect(() => {
     void loadProjects();
@@ -93,17 +99,29 @@ export function DesignView({ active = true, sideCollapsed = false, footer }: Pro
     setSelectedId(null);
     setTarget(null);
     setImageTarget(null);
+    setVideoTarget(null);
+    setExported(null);
   }, [project?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const selected = project?.cards.find((c) => c.id === selectedId);
   const candidate = findCandidate(project, selectedId);
   const image = findImage(project, selectedId);
+  const video = findVideo(project, selectedId);
 
-  // 选中图片卡片时操作坞切到「图片」，选中方案卡片时切回「界面」
+  // 选中图片卡片时操作坞切到「图片」，视频卡片切到「视频」，方案卡片切回「界面」
   useEffect(() => {
     if (image) setGenState((g) => (g.media === 'image' ? g : { ...g, media: 'image' }));
+    else if (video) setGenState((g) => (g.media === 'video' ? g : { ...g, media: 'video' }));
     else if (candidate) setGenState((g) => (g.media === 'ui' ? g : { ...g, media: 'ui' }));
-  }, [image?.id, candidate?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [image?.id, video?.id, candidate?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  // 选中视频卡片时默认定位到第一个镜头；镜头被删除（或卡片被替换）后修正
+  useEffect(() => {
+    if (!video) return;
+    if (!videoTarget || videoTarget.cardId !== video.id || !video.timeline.shots.some((s) => s.id === videoTarget.shotId)) {
+      const first = video.timeline.shots[0];
+      setVideoTarget(first ? { cardId: video.id, shotId: first.id } : null);
+    }
+  }, [video, videoTarget]);
   // 图层被删除（或撤销）后清掉失效的选中
   useEffect(() => {
     if (!imageTarget) return;
@@ -155,6 +173,9 @@ export function DesignView({ active = true, sideCollapsed = false, footer }: Pro
               setTarget((t) => (t && t.cardId !== id ? null : t));
               setImageTarget((t) => (t && t.cardId !== id ? null : t));
             },
+            videoTarget,
+            setVideoTarget,
+            ...(onOpenApiSettings ? { openApiSettings: onOpenApiSettings } : {}),
             target,
             setTarget,
             imageTarget,
@@ -165,7 +186,7 @@ export function DesignView({ active = true, sideCollapsed = false, footer }: Pro
             setGen: (g) => setGenState((cur) => ({ ...cur, ...g })),
           }
         : null,
-    [project, selectedId, target, imageTarget, imageTool, gen],
+    [project, selectedId, target, imageTarget, imageTool, gen, videoTarget, onOpenApiSettings],
   );
 
   /** 图层面板的本地修改：生成补丁后 commit，不调用 Agent */
@@ -179,11 +200,11 @@ export function DesignView({ active = true, sideCollapsed = false, footer }: Pro
   };
 
   const exportCard = async (format: ExportFormat): Promise<void> => {
-    const c = candidate ?? image;
+    const c = candidate ?? image ?? video;
     if (!project || !c) return;
     const r = await designApi().exportCard(project.id, c.id, format);
     if (!r.ok) return setDesignError(r.error.message);
-    if (r.value) setExported({ dir: r.value.dir, format });
+    if (r.value) setExported({ projectId: project.id, dir: r.value.dir, format });
   };
 
   const newProject = async (): Promise<void> => {
@@ -271,18 +292,22 @@ export function DesignView({ active = true, sideCollapsed = false, footer }: Pro
               </Button>
             </div>
 
-            {s.error && (
-              <Banner className="dz-banner" onClose={() => setDesignError(null)}>
-                {s.error}
-              </Banner>
-            )}
-            {exported && (
-              <Banner className="dz-banner" tone="ok" onClose={() => setExported(null)}>
-                已导出 {EXPORT_LABELS[exported.format]}：{exported.dir}
-                <Button size="sm" variant="link" onClick={() => void window.hub.openPath(exported.dir, '.').catch(() => undefined)}>
-                  打开
-                </Button>
-              </Banner>
+            {(s.error || exported) && (
+              <div className="dz-banners">
+                {s.error && (
+                  <Banner onClose={() => setDesignError(null)}>
+                    {s.error}
+                  </Banner>
+                )}
+                {exported && (
+                  <Banner tone="ok" onClose={() => setExported(null)}>
+                    已导出 {EXPORT_LABELS[exported.format]}：{exported.dir}
+                    <Button size="sm" variant="link" onClick={() => void window.hub.openPath(exported.dir, '.').catch(() => undefined)}>
+                      打开
+                    </Button>
+                  </Banner>
+                )}
+              </div>
             )}
 
             <DesignCanvas />
@@ -294,7 +319,7 @@ export function DesignView({ active = true, sideCollapsed = false, footer }: Pro
           <div className="dz-welcome">
             <Icon name="image" size={28} />
             <div className="dz-empty-title">设计</div>
-            <p className="muted small">写下需求，让各家先发散出方向；再点选区块批注、收敛变体，本地微调和混搭 0 额度。</p>
+            <p className="muted small">写下需求，让各家先发散出方向（界面、图片或视频分镜）；再点选区块批注、收敛变体，本地微调和混搭 0 额度。</p>
             <Button variant="primary" icon="plus" onClick={() => void newProject()}>
               新建设计项目
             </Button>
@@ -303,12 +328,12 @@ export function DesignView({ active = true, sideCollapsed = false, footer }: Pro
       </div>
 
       {project && selected && (
-        <aside className="dz-panel" aria-label="卡片设置">
+        <aside className={`dz-panel ${video ? 'is-wide' : ''}`} aria-label="卡片设置">
           <div className="dz-panel-head">
             <span className="dz-panel-title">
               {selected.kind === 'candidate'
                 ? selected.spec.name
-                : selected.kind === 'image'
+                : selected.kind === 'image' || selected.kind === 'video'
                   ? selected.name
                   : selected.kind === 'group'
                   ? selected.label
@@ -431,15 +456,37 @@ export function DesignView({ active = true, sideCollapsed = false, footer }: Pro
                 onReplaceAsset={(layerId, asset) => layerCommit(() => replaceLayerAssetPatch(project, image.id, layerId, asset), '替换图层图片')}
                 onRedo={(layerId) => {
                   setImageTarget({ cardId: image.id, layerId, region: null });
-                  setGenState({ media: 'image', imageMode: 'redo' });
+                  setGenState((g) => ({ ...g, media: 'image', imageMode: 'redo' }));
                 }}
                 onInpaint={(layerId) => {
                   setImageTarget((t) => ({ cardId: image.id, layerId, region: t?.cardId === image.id && t.layerId === layerId ? t.region : null }));
                   setImageTool('region');
-                  setGenState({ media: 'image', imageMode: 'inpaint' });
+                  setGenState((g) => ({ ...g, media: 'image', imageMode: 'inpaint' }));
                 }}
                 knownAssets={knownAssets}
                 onError={setDesignError}
+              />
+            </>
+          )}
+          {video && (
+            <>
+              <div className="dz-panel-meta">
+                <Pill tone="accent">{VIDEO_ORIGIN_LABELS[video.origin]}</Pill>
+                <span className="muted small">{video.timeline.aspectRatio === '9:16' ? '竖屏 720×1280' : '横屏 1280×720'} · 30 fps</span>
+                {video.route && <span className="muted small">{routeLabel(video.route)}</span>}
+              </div>
+              <TimelinePanel
+                project={project}
+                card={video}
+                target={videoTarget}
+                onSelectShot={(shotId) => setVideoTarget({ cardId: video.id, shotId })}
+                onCommit={(f, label) => layerCommit(f, label)}
+                onRedoShot={(shotId) => {
+                  setVideoTarget({ cardId: video.id, shotId });
+                  setGenState((g) => ({ ...g, media: 'video', videoMode: 'redo' }));
+                }}
+                onExport={(format) => void exportCard(format)}
+                {...(onOpenApiSettings ? { openApiSettings: onOpenApiSettings } : {})}
               />
             </>
           )}

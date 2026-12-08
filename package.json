@@ -18,7 +18,7 @@
   "type": "module",
   "scripts": {
     "dev": "electron-vite dev",
-    "build": "electron-vite build && node scripts/build-host.mjs",
+    "build": "electron-vite build && node --check out/main/index.js && node scripts/build-host.mjs",
     "build:host": "node scripts/build-host.mjs",
     "start": "electron-vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
@@ -39,6 +39,8 @@
     "@openai/codex-sdk": "^0.174.0",
     "@xyflow/react": "^13.0.3",
     "electron-updater": "^6.8.11",
+    "mediabunny": "1.66.5",
+    "mp4-muxer": "5.2.2",
     "parse5": "8.1.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",

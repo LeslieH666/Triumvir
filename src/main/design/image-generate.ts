@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -14,6 +14,7 @@ import { imageApiCost, openAiSize, requestApiImage, type ImageApiSettings, type 
 import { imageBytes, imageDataUrl, type RasterImage } from './image-bytes';
 import { subscriptionImage } from './image-subscription';
 import { assertSketchSvg, safeSvg } from './image-svg';
+import { PaidQuotes } from './paid-quote';
 import { imageOpSchema } from './schema';
 import { type DesignStore } from './store';
 
@@ -22,7 +23,6 @@ type Send = (event: DesignProgress) => void;
 const providers = { claude: 'anthropic', codex: 'openai', antigravity: 'google' } as const;
 const MAX_PROVIDER_PROMPT = 16_000;
 const MAX_HISTORY_PROMPT = 6_000;
-const quoteTTL = 5 * 60_000;
 
 export interface ImageRasterizer {
   raster(source: string, size: Size, crop?: ImageRect, fit?: boolean, cropSize?: Size): Promise<RasterImage>;
@@ -46,14 +46,6 @@ interface ImageWork {
   layer?: ImageLayer;
   expiresAt?: number;
 }
-interface Quote {
-  projectId: string;
-  rev: number;
-  operationHash: string;
-  prices: { estimate: DesignEstimate; credentialVersion?: string }[];
-  expiresAt: number;
-}
-
 function layerBox({ width, height }: Size, x = 0, y = 0) {
   return { width, height, x, y, id: randomUUID(), opacity: 1, blendMode: 'normal' as const };
 }
@@ -106,22 +98,14 @@ function parseImageOperation(input: unknown): ImageDesignOp {
   return op.kind === 'image-diverge' ? { ...op, referenceAssetIds: [...new Set(op.referenceAssetIds)] } : op;
 }
 
-function fingerprint(op: ImageDesignOp): string {
-  return createHash('sha256').update(JSON.stringify(op)).digest('hex');
-}
-
 function isLocalTextRedo(project: DesignProject, op: ImageDesignOp): boolean {
   if (op.kind !== 'image-redo-layer') return false;
   const parent = project.cards.find((card) => card.id === op.parentCardId);
   return parent?.kind === 'image' && parent.composition.layers.some((layer) => layer.id === op.layerId && layer.kind === 'text');
 }
 
-function confirmationRequired(): DesignFailure {
-  return new DesignFailure('PRICE_CONFIRMATION_REQUIRED', '请重新估算并确认本次图片生成费用', true);
-}
-
 export class ImageGenerator {
-  private readonly quotes = new Map<string, Quote>();
+  private readonly quotes = new PaidQuotes('图片');
 
   constructor(private readonly store: DesignStore, private readonly userData: string,
     private readonly adapters: Record<AgentId, AgentAdapter>, private readonly rasterizer?: ImageRasterizer,
@@ -132,37 +116,19 @@ export class ImageGenerator {
     const work = this.prepare(project, parseImageOperation(input));
     const prices = work.jobs.map(({ api, estimate }) => ({ estimate, credentialVersion: api?.credentialVersion }));
     if (!work.jobs.some((job) => job.api)) return prices.map(({ estimate }) => estimate);
-    const now = Date.now();
-    for (const [token, quote] of this.quotes) if (quote.expiresAt <= now) this.quotes.delete(token);
-    if (this.quotes.size >= 256) this.quotes.delete(this.quotes.keys().next().value!);
-    const token = randomUUID();
-    const expiresAt = now + quoteTTL;
-    this.quotes.set(token, { projectId: project.id, rev: project.rev, operationHash: fingerprint(work.op), prices, expiresAt });
-    return work.jobs.map(({ api, estimate }) => api ? { ...estimate, confirmation: { token, expiresAt } } : estimate);
+    const confirmation = this.quotes.issue(project, work.op, prices);
+    return work.jobs.map(({ api, estimate }) => api ? { ...estimate, confirmation } : estimate);
   }
 
   authorize(project: DesignProject, input: unknown, baseRev: number, token?: string): ImageWork {
     const op = parseImageOperation(input);
     const routes = op.kind === 'image-diverge' ? op.directions.map(({ route }) => route) : [op.route];
     if (!routes.some(({ channel }) => channel === 'api') || isLocalTextRedo(project, op)) return this.prepare(project, op);
-    const quote = typeof token === 'string' ? this.quotes.get(token) : undefined;
-    if (!quote || project.id !== quote.projectId || project.rev !== baseRev || project.rev !== quote.rev ||
-        Date.now() >= quote.expiresAt || quote.operationHash !== fingerprint(op)) {
-      throw confirmationRequired();
-    }
-    let work: ImageWork;
-    try {
-      work = this.prepare(project, op);
-    } catch (error) {
-      if (error instanceof DesignFailure && ['API_KEY_REQUIRED', 'UNSUPPORTED_MODEL', 'KEY_STORAGE_UNAVAILABLE'].includes(error.code)) {
-        throw confirmationRequired();
-      }
-      throw error;
-    }
-    const prices = work.jobs.map(({ api, estimate }) => ({ estimate, credentialVersion: api?.credentialVersion }));
-    if (!isDeepStrictEqual(quote.prices, prices)) throw confirmationRequired();
-    this.quotes.delete(token!);
-    return { ...work, expiresAt: quote.expiresAt };
+    const { work, expiresAt } = this.quotes.consume(project, op, baseRev, token, () => {
+      const work = this.prepare(project, op);
+      return { work, prices: work.jobs.map(({ api, estimate }) => ({ estimate, credentialVersion: api?.credentialVersion })) };
+    });
+    return { ...work, expiresAt };
   }
 
   private prepare(project: DesignProject, op: ImageDesignOp): ImageWork {
@@ -232,7 +198,7 @@ export class ImageGenerator {
     const base = { taskId, projectId: project.id };
     let quotedRev = project.rev;
     const assertPriceRev = async (): Promise<void> => {
-      if ((await this.store.open(project.id)).rev !== quotedRev) throw confirmationRequired();
+      if ((await this.store.open(project.id)).rev !== quotedRev) throw this.quotes.required();
     };
     try {
       await Promise.all(work.jobs.map(async (job) => {
@@ -347,9 +313,9 @@ export class ImageGenerator {
       try {
         version = this.settings!.resolve(job.api.provider, job.api.model).credentialVersion;
       } catch {
-        throw confirmationRequired();
+        throw this.quotes.required();
       }
-      if (job.api.credentialVersion !== version || expiresAt === undefined || Date.now() >= expiresAt) throw confirmationRequired();
+      if (job.api.credentialVersion !== version || expiresAt === undefined || Date.now() >= expiresAt) throw this.quotes.required();
     }
     const result = job.api ? await this.sendApi(job.api, { ...apiSize, prompt: job.prompt, refs, mask,
       transparent: job.direction?.mode === 'ai-assets' }, signal)

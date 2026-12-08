@@ -1,13 +1,16 @@
 import { randomUUID } from 'node:crypto';
-import { constants, existsSync } from 'node:fs';
-import { copyFile, mkdir, open, readFile, readdir, rename, rm, stat } from 'node:fs/promises';
+import { constants, existsSync, lstatSync } from 'node:fs';
+import { copyFile, lstat, mkdir, open, readFile, readdir, rename, rm, stat } from 'node:fs/promises';
 import { extname, isAbsolute, join } from 'node:path';
+import { z } from 'zod';
 import { applyPatch } from '@shared/design/patch';
-import { DESIGN_PROJECT_SCHEMA_VERSION, type AssetRef, type DesignProject, type DesignProjectSummary, type Patch } from '@shared/design/types';
+import { DESIGN_PROJECT_SCHEMA_VERSION, type AssetRef, type DesignProject, type DesignProjectSummary, type Patch, type VideoArtifact } from '@shared/design/types';
 import { writeJsonAtomic } from '../util/fsAtomic';
 import { DesignFailure } from './errors';
 import { assertBitmap, imageBytes, MAX_ASSET_BYTES, type RasterImage } from './image-bytes';
 import { assertEmbeddedBitmapSizes } from './image-svg';
+import { hasStaleVideoArtifacts } from './video-timeline';
+import { videoBytes, MAX_VIDEO_BYTES, type VideoBytes } from './video-bytes';
 import { MAX_LAYER_PROMPT, MAX_LAYER_SVG, patchSchema, projectSchema } from './schema';
 
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
@@ -18,12 +21,36 @@ const IMAGE_TYPES: Record<string, string> = {
 type Migration = (document: Record<string, unknown>) => Record<string, unknown>;
 const migrations: ReadonlyMap<number, Migration> = new Map([
   [1, (document) => ({ ...document, schemaVersion: 2 })],
+  [2, (document) => ({ ...document, schemaVersion: 3 })],
 ]);
+
+const artifactReceipt = z.tuple([
+  z.string(), z.string().nullable(), z.enum(['poster', 'clip', 'composition']),
+  z.string().regex(UUID), z.string().regex(/^[0-9a-f]{64}$/),
+]);
+const artifactHistory = z.array(artifactReceipt);
+type ArtifactReceipt = z.infer<typeof artifactReceipt>;
+
+function* videoReceipts(project: DesignProject): Generator<ArtifactReceipt> {
+  function receipt(cardId: string, shotId: string | null, kind: ArtifactReceipt[2], artifact: VideoArtifact): ArtifactReceipt {
+    return [cardId, shotId, kind, artifact.assetId, artifact.sourceHash];
+  }
+  for (const card of project.cards) {
+    if (card.kind !== 'video') continue;
+    if (card.composition) yield receipt(card.id, null, 'composition', card.composition);
+    for (const shot of card.timeline.shots) {
+      if (shot.poster) yield receipt(card.id, shot.id, 'poster', shot.poster);
+      if (shot.clip) yield receipt(card.id, shot.id, 'clip', shot.clip);
+    }
+  }
+}
 
 function assetFilename(asset: AssetRef): string | undefined {
   const extension = extname(asset.file).toLowerCase();
   const filename = `${asset.id}${extension}`;
-  const validMime = IMAGE_TYPES[extension] === asset.mime || (extension === '.svg' && asset.mime === 'image/svg');
+  const validMime = IMAGE_TYPES[extension] === asset.mime ||
+    (extension === '.svg' && asset.mime === 'image/svg') || (extension === '.mp4' && asset.mime === 'video/mp4') ||
+    (extension === '.webm' && asset.mime === 'video/webm');
   if (UUID.test(asset.id) && validMime &&
       asset.file.replaceAll('\\', '/') === ['assets', filename].join('/')) return filename;
 }
@@ -35,6 +62,9 @@ function parseProject(document: unknown, code: string): DesignProject {
     throw new DesignFailure(code, `设计项目数据无效（${field}）`);
   }
   for (const card of parsed.data.cards) {
+    if (card.kind === 'video' && hasStaleVideoArtifacts(card)) {
+      throw new DesignFailure(code, '视频分镜规格已变更，请同时清理失效的静帧、片段或整片引用');
+    }
     if (card.kind !== 'image') continue;
     for (const layer of card.composition.layers) {
       if (layer.kind === 'svg') assertEmbeddedBitmapSizes(layer.svg);
@@ -88,8 +118,9 @@ export class DesignStore {
     return task;
   }
 
-  private persist(dir: string, project: DesignProject): void {
-    writeJsonAtomic(join(dir, 'project.json'), project);
+  private persist(dir: string, project: DesignProject, issued = new Map<string, ArtifactReceipt>()): void {
+    for (const receipt of videoReceipts(project)) issued.set(JSON.stringify(receipt), receipt);
+    writeJsonAtomic(join(dir, 'project.json'), issued.size ? { ...project, videoArtifactHistory: [...issued.values()] } : project);
   }
 
   async list(): Promise<DesignProjectSummary[]> {
@@ -129,6 +160,10 @@ export class DesignStore {
   }
 
   async open(id: string): Promise<DesignProject> {
+    return (await this.readDocument(id)).project;
+  }
+
+  private async readDocument(id: string): Promise<{ project: DesignProject; issued: Map<string, ArtifactReceipt> }> {
     const raw = await readFile(join(this.directory(id), 'project.json'), 'utf8')
       .catch((error: NodeJS.ErrnoException) => {
         if (error.code === 'ENOENT') throw new DesignFailure('NOT_FOUND', '找不到该设计项目');
@@ -140,17 +175,31 @@ export class DesignStore {
     } catch {
       throw new DesignFailure('INVALID_PROJECT', '设计项目文件已损坏');
     }
+    const issued = new Map<string, ArtifactReceipt>();
+    if (document && typeof document === 'object' && 'videoArtifactHistory' in document) {
+      const { videoArtifactHistory, ...data } = document;
+      const parsed = artifactHistory.safeParse(videoArtifactHistory);
+      if (!parsed.success) throw new DesignFailure('INVALID_PROJECT', '视频产物签发记录无效');
+      for (const receipt of parsed.data) issued.set(JSON.stringify(receipt), receipt);
+      document = data;
+    }
     const project = migrateProject(document);
     if (project.id !== id) throw new DesignFailure('INVALID_PROJECT', '设计项目 ID 与文件目录不一致');
-    return project;
+    // Earlier v3 projects have no history. Only their current backend-owned references can be seeded.
+    for (const receipt of videoReceipts(project)) issued.set(JSON.stringify(receipt), receipt);
+    return { project, issued };
   }
 
   update(id: string, mutate: (project: DesignProject) => DesignProject): Promise<DesignProject> {
+    return this.updateDocument(id, mutate);
+  }
+
+  private updateDocument(id: string, mutate: (project: DesignProject, issued: ReadonlyMap<string, ArtifactReceipt>) => DesignProject) {
     const dir = this.directory(id);
     return this.serial(id, async () => {
-      const current = await this.open(id);
-      const next = this.nextRevision(current, mutate(current));
-      this.persist(dir, next);
+      const { project: current, issued } = await this.readDocument(id);
+      const next = this.nextRevision(current, mutate(current, issued));
+      this.persist(dir, next, issued);
       return next;
     });
   }
@@ -158,14 +207,20 @@ export class DesignStore {
   commitImages(id: string, images: RasterImage[], mutate: (project: DesignProject, assets: AssetRef[]) => DesignProject,
     signal: AbortSignal,
   ): Promise<{ project: DesignProject; assets: AssetRef[] }> {
+    return this.commitMedia(id, images, mutate, signal);
+  }
+
+  commitMedia(id: string, media: (RasterImage | VideoBytes)[], mutate: (project: DesignProject, assets: AssetRef[]) => DesignProject,
+    signal: AbortSignal,
+  ): Promise<{ project: DesignProject; assets: AssetRef[] }> {
     const dir = this.directory(id);
-    const assets = images.map(({ bytes }) => {
-      const image = imageBytes(bytes);
+    const assets = media.map(({ bytes, mime }) => {
+      const asset = mime.startsWith('video/') ? videoBytes(bytes) : imageBytes(bytes);
       const id = randomUUID();
-      return { id, mime: image.mime, file: join('assets', `${id}.${image.extension}`) };
+      return { id, mime: asset.mime, file: join('assets', `${id}.${asset.extension}`) };
     });
     return this.serial(id, async () => {
-      const current = await this.open(id);
+      const { project: current, issued } = await this.readDocument(id);
       signal.throwIfAborted();
       const next = this.nextRevision(current, mutate(current, assets));
       const written: string[] = [];
@@ -175,13 +230,13 @@ export class DesignStore {
           const handle = await open(path, 'wx');
           written.push(path);
           try {
-            await handle.writeFile(images[index].bytes, { signal });
+            await handle.writeFile(media[index].bytes, { signal });
           } finally {
             await handle.close();
           }
         }
         signal.throwIfAborted();
-        this.persist(dir, next);
+        this.persist(dir, next, issued);
         return { project: next, assets };
       } catch (error) {
         await Promise.allSettled(written.map((path) => rm(path, { force: true })));
@@ -191,7 +246,7 @@ export class DesignStore {
   }
 
   save(id: string, baseRev: number, patch: Patch): Promise<DesignProject> {
-    return this.update(id, (current) => {
+    return this.updateDocument(id, (current, issued) => {
       assertRev(current, baseRev);
       const ops = patchSchema.safeParse(patch);
       if (!ops.success || ops.data.some(({ op, path }) =>
@@ -203,6 +258,18 @@ export class DesignStore {
         const filename = assetFilename(asset);
         if (!filename || !existsSync(join(this.directory(id), 'assets', filename))) {
           throw new DesignFailure('INVALID_ASSET', '设计素材尚未导入或文件已丢失');
+        }
+      }
+      const currentReceipts = new Set([...videoReceipts(current)].map((receipt) => JSON.stringify(receipt)));
+      const assets = new Map(next.assets.map((asset) => [asset.id, asset]));
+      for (const receipt of videoReceipts(next)) {
+        const key = JSON.stringify(receipt);
+        if (!issued.has(key)) throw new DesignFailure('INVALID_PATCH', '视频渲染产物只能由后端写入');
+        if (currentReceipts.has(key)) continue;
+        const asset = assets.get(receipt[3]);
+        const filename = asset && assetFilename(asset);
+        if (!filename || !lstatSync(join(this.directory(id), 'assets', filename), { throwIfNoEntry: false })?.isFile()) {
+          throw new DesignFailure('INVALID_ASSET', '待恢复的视频产物文件已丢失');
         }
       }
       return next;
@@ -257,6 +324,10 @@ export class DesignStore {
     if (!asset || !filename) {
       throw new DesignFailure('NOT_FOUND', '找不到该设计素材');
     }
+    if (asset.mime.startsWith('video/')) {
+      await this.videoFile(id, assetId);
+      return `design-video://asset/${id}/${assetId}`;
+    }
     const path = join(this.directory(id), 'assets', filename);
     if ((await stat(path)).size > MAX_ASSET_BYTES) throw new DesignFailure('INVALID_ASSET', '请选择不超过 20 MB 的图片');
     const contents = await readFile(path);
@@ -265,6 +336,19 @@ export class DesignStore {
     else assertBitmap(contents, mime);
     // Renderer 只把素材 URL 用作 <img> 的 src（SVG 的图像模式禁用脚本）。
     return `data:${mime};base64,${contents.toString('base64')}`;
+  }
+
+  async videoFile(id: string, assetId: string): Promise<{ path: string; mime: string; size: number }> {
+    const project = await this.open(id);
+    const asset = project.assets.find((item) => item.id === assetId);
+    const filename = asset && assetFilename(asset);
+    if (!filename || !asset?.mime.startsWith('video/')) throw new DesignFailure('NOT_FOUND', '找不到该视频素材');
+    const path = join(this.directory(id), 'assets', filename);
+    const info = await lstat(path).catch(() => null);
+    if (!info?.isFile() || info.size < 16 || info.size > MAX_VIDEO_BYTES) {
+      throw new DesignFailure('INVALID_ASSET', '视频素材无法读取，或文件已损坏/超过 128 MB 上限');
+    }
+    return { path, mime: asset.mime, size: info.size };
   }
 
   private nextRevision(current: DesignProject, next: DesignProject): DesignProject {

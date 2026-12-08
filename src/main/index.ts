@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, nativeTheme, screen, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, nativeTheme, protocol, screen, shell } from 'electron';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -32,6 +32,7 @@ import { adapters } from './agents/registry';
 import { CheckpointStore } from './checkpoints';
 import { ContextHub, isProjectScope } from './context/store';
 import { registerDesignIpc } from './design/ipc';
+import { VIDEO_SCHEME } from './design/video-protocol';
 import { loadOrCreateMcpToken, startMcpServer } from './mcp/server';
 import { QuotaService } from './quota';
 import {
@@ -100,6 +101,8 @@ let engineRef: WorkflowEngine | null = null;
 let remoteRef: RemoteManager | null = null;
 let forceQuit = false;
 let quitInProgress = false;
+let quitting = false;
+let disposeDesign: (() => void) | undefined;
 
 const dataDir = (): string => app.getPath('userData');
 const workflowsDir = (): string => join(dataDir(), 'workflows');
@@ -284,7 +287,7 @@ async function bootstrap(): Promise<void> {
 
   const quota = new QuotaService(() => settings.choice('antigravity')?.model);
   const availability = new AvailabilityService(quota);
-  app.once('will-quit', registerDesignIpc(dataDir(), join(import.meta.dirname, '..', 'renderer'), () => availability.get()));
+  disposeDesign = registerDesignIpc(dataDir(), join(import.meta.dirname, '..', 'renderer'), () => availability.get());
   let quotaRefresh: ReturnType<typeof setTimeout> | undefined;
   quota.on('change', (value) => broadcast('quota:changed', value));
   availability.on('change', (value) => broadcast('availability:changed', value));
@@ -923,6 +926,10 @@ function createWindow(): void {
       e.preventDefault();
     }
   });
+  win.once('closed', () => {
+    win = null;
+    if (!IS_MAC && !quitting) app.quit();
+  });
   if (process.env.ELECTRON_RENDERER_URL) void win.loadURL(process.env.ELECTRON_RENDERER_URL);
   else void win.loadFile(join(import.meta.dirname, '../renderer/index.html'));
 }
@@ -930,8 +937,16 @@ function createWindow(): void {
 app.on('before-quit', (e) => {
   if (!confirmQuitIfRunning()) {
     e.preventDefault();
+    return;
   }
+  quitting = true;
+  disposeDesign?.();
 });
+
+protocol.registerSchemesAsPrivileged([{
+  scheme: VIDEO_SCHEME,
+  privileges: { standard: true, secure: true, stream: true, supportFetchAPI: true, corsEnabled: true },
+}]);
 
 app.whenReady().then(async () => {
   if (IS_MAC && !app.isPackaged && existsSync(iconPath)) app.dock?.setIcon(iconPath);
@@ -940,11 +955,14 @@ app.whenReady().then(async () => {
   } catch (err) {
     dialog.showErrorBox('Triumvir 启动失败', String(err));
   }
+  if (quitting) return;
   createWindow();
   if (!IS_MAC) nativeTheme.on('updated', syncTitleBarOverlay);
-  app.on('activate', () => BrowserWindow.getAllWindows().length === 0 && createWindow());
+  app.on('activate', () => {
+    if (!quitting && (!win || win.isDestroyed())) createWindow();
+  });
 });
 
 app.on('window-all-closed', () => {
-  if (!IS_MAC) app.quit();
+  if (!IS_MAC && !quitting) app.quit();
 });

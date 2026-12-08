@@ -19,12 +19,16 @@ const PROVIDER_LABELS: Record<DesignRoute['provider'], string> = { anthropic: 'A
 export function opRoutes(op: DesignOp): DesignRoute[] {
   switch (op.kind) {
     case 'brief':
+    case 'video-compose':
       return [];
     case 'diverge':
     case 'refine':
+    case 'video-diverge':
       return op.routes;
     case 'image-diverge':
       return op.directions.map((d) => d.route);
+    case 'video-render-shot':
+      return op.route ? [op.route] : [];
     default:
       return [op.route];
   }

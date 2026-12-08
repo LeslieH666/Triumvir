@@ -28,9 +28,21 @@ export const CARD_HEAD_H = 36;
 export const IMAGE_CARD_W = 420;
 export const cardWidth = (c: DesignCard): number =>
   c.w ?? (c.kind === 'reference' ? 280 : c.kind === 'component' ? 360 : c.kind === 'group' ? 800 : c.kind === 'image' ? IMAGE_CARD_W : CARD_W);
+/** 视频卡片分镜条的列数：横屏 4 列，竖屏 6 列 */
+export const storyboardCols = (aspect: '16:9' | '9:16'): number => (aspect === '9:16' ? 6 : 4);
+/** 视频卡片的估算高度（分镜条网格 + 底部信息行），实际尺寸由 xyflow 测量 */
+function videoCardHeight(c: Extract<DesignCard, { kind: 'video' }>): number {
+  const cols = storyboardCols(c.timeline.aspectRatio);
+  const tileW = (cardWidth(c) - 20 - (cols - 1) * 6) / cols;
+  const tileH = (tileW * (c.timeline.aspectRatio === '9:16' ? 16 : 9)) / (c.timeline.aspectRatio === '9:16' ? 9 : 16) + 20;
+  const rows = Math.max(1, Math.ceil(c.timeline.shots.length / cols));
+  return CARD_HEAD_H + 20 + rows * tileH + (rows - 1) * 6 + 32;
+}
 export const cardHeight = (c: DesignCard): number =>
   c.h ??
-  (c.kind === 'candidate'
+  (c.kind === 'video'
+    ? Math.round(videoCardHeight(c))
+    : c.kind === 'candidate'
     ? CARD_HEAD_H + Math.round((PREVIEW_H * cardWidth(c)) / PREVIEW_W)
     : c.kind === 'image'
       ? CARD_HEAD_H + Math.round((c.composition.height * cardWidth(c)) / Math.max(1, c.composition.width))

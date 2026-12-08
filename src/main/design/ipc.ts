@@ -1,21 +1,30 @@
-import { BrowserWindow, dialog, ipcMain, safeStorage, type IpcMainInvokeEvent } from 'electron';
+import { BrowserWindow, dialog, ipcMain, protocol, safeStorage, type IpcMainInvokeEvent } from 'electron';
+import { readFile } from 'node:fs/promises';
 import type { DesignApi, DesignResult } from '@shared/design/types';
 import type { AvailabilityMap } from '@shared/types';
 import { adapters } from '../agents/registry';
 import { DesignFailure, designResult } from './errors';
-import { exportDesign } from './export';
+import { exportDesign, writeDesignExport } from './export';
 import { availableBriefRoute, DesignGenerator } from './generate';
 import { ImageApiSettings } from './image-api';
 import { ImageGenerator } from './image-generate';
 import { ChromiumImageRenderer, exportImage } from './image-render';
 import { DesignStore } from './store';
+import { VideoGenerator } from './video-generate';
+import { ChromiumVideoRenderer } from './video-render';
+import { registerVideoProtocol } from './video-protocol';
 
 export function registerDesignIpc(userData: string, runtimeDir: string, availability: () => Promise<AvailabilityMap>): () => void {
   const store = new DesignStore(userData);
   const renderer = new ChromiumImageRenderer(runtimeDir);
   const imageSettings = new ImageApiSettings(userData, safeStorage);
   const images = new ImageGenerator(store, userData, adapters, renderer, imageSettings);
-  const generator = new DesignGenerator(store, userData, adapters, async () => availableBriefRoute(await availability()), true, images);
+  registerVideoProtocol(protocol, store);
+  const videos = new VideoGenerator(store, new ChromiumVideoRenderer(runtimeDir, store), imageSettings, undefined, async (source) => {
+    const png = await renderer.raster(source, { width: 768, height: 768 }, undefined, true);
+    return { type: 'image', data: png.bytes.toString('base64'), mime_type: 'image/png' };
+  });
+  const generator = new DesignGenerator(store, userData, adapters, async () => availableBriefRoute(await availability()), true, images, videos);
   type Method = Exclude<keyof DesignApi, 'onProgress'>;
   type Value<K extends Method> = Awaited<ReturnType<DesignApi[K]>> extends DesignResult<infer T> ? T : never;
   function handle<K extends Method>(name: K, run: (
@@ -41,18 +50,34 @@ export function registerDesignIpc(userData: string, runtimeDir: string, availabi
   handle('listImageApiConfigs', () => imageSettings.list());
   handle('setImageApiConfig', (_event, input) => imageSettings.set(input));
   handle('exportCard', async (event, id, cardId, format) => {
+    const video = format === 'mp4' || format === 'webm';
     const image = format === 'png' || format === 'svg';
-    if (!image && format !== 'html' && format !== 'react') throw new DesignFailure('INVALID_INPUT', '请选择支持的导出格式');
+    if (!video && !image && format !== 'html' && format !== 'react') throw new DesignFailure('INVALID_INPUT', '请选择支持的导出格式');
     const project = await store.open(id);
     const card = project.cards.find((item) => item.id === cardId);
     if (!card) throw new DesignFailure('NOT_FOUND', '找不到要导出的卡片');
-    if (card.kind !== (image ? 'image' : 'candidate')) throw new DesignFailure('INVALID_INPUT', '该卡片不支持所选导出格式');
+    if (card.kind !== (video ? 'video' : image ? 'image' : 'candidate')) throw new DesignFailure('INVALID_INPUT', '该卡片不支持所选导出格式');
+    let videoFile: Awaited<ReturnType<DesignStore['videoFile']>> | undefined;
+    if (video && card.kind === 'video') {
+      if (!card.composition) throw new DesignFailure('VIDEO_NOT_READY', '请先合成整片视频后再导出');
+      videoFile = await store.videoFile(id, card.composition.assetId);
+      if (videoFile.mime !== `video/${format}`) {
+        throw new DesignFailure('VIDEO_FORMAT_UNAVAILABLE', `当前成片为 ${videoFile.mime === 'video/webm' ? 'WebM' : 'MP4'}，请选择对应的导出格式`);
+      }
+    }
     const options: Electron.OpenDialogOptions = { title: '选择导出目录', properties: ['openDirectory', 'createDirectory'] };
     const window = BrowserWindow.fromWebContents(event.sender);
     const selection = window ? await dialog.showOpenDialog(window, options) : await dialog.showOpenDialog(options);
     if (selection.canceled || !selection.filePaths[0]) return null;
+    if (videoFile) {
+      const current = (await store.open(id)).cards.find((item) => item.id === cardId);
+      if (card.kind !== 'video' || current?.kind !== 'video' || current.composition?.assetId !== card.composition?.assetId) {
+        throw new DesignFailure('VIDEO_NOT_READY', '导出期间整片已发生变化，请重新导出最新成片');
+      }
+      return writeDesignExport(selection.filePaths[0], format, new Map([[`video.${format}`, await readFile(videoFile.path)]]));
+    }
     if (image && card.kind === 'image') return exportImage(store, id, card, renderer, format, selection.filePaths[0]);
-    if (!image && card.kind === 'candidate') return exportDesign(card, project.mockData ?? {}, format, selection.filePaths[0], runtimeDir);
+    if ((format === 'html' || format === 'react') && card.kind === 'candidate') return exportDesign(card, project.mockData ?? {}, format, selection.filePaths[0], runtimeDir);
     return null;
   });
 

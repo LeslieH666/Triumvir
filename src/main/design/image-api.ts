@@ -73,14 +73,26 @@ export class ImageApiSettings {
   }
 
   resolve(provider: ImageApiProvider, requestedModel?: string): ResolvedImageApi {
-    const config = this.read()[provider];
-    if (!config?.encrypted) throw new DesignFailure('API_KEY_REQUIRED', '请先前往「设置 → 图片 API」配置图片 API 密钥');
+    const config = this.configWithKey(provider);
     const model = requestedModel ?? config.model;
     priceOf(provider, model);
+    return { provider, model, ...this.resolveCredential(config) };
+  }
+
+  resolveGoogleCredential(): Pick<ResolvedImageApi, 'apiKey' | 'credentialVersion'> {
+    return this.resolveCredential(this.configWithKey('google'));
+  }
+
+  private configWithKey(provider: ImageApiProvider): { encrypted: string; model: string } {
+    const config = this.read()[provider];
+    if (!config?.encrypted) throw new DesignFailure('API_KEY_REQUIRED', '请先前往「设置 → 图片 API」配置图片 API 密钥');
+    return { model: config.model, encrypted: config.encrypted };
+  }
+
+  private resolveCredential(config: { encrypted: string; model: string }): Pick<ResolvedImageApi, 'apiKey' | 'credentialVersion'> {
     return {
-      provider, model,
       credentialVersion: createHash('sha256').update(config.encrypted).update('\0').update(config.model).digest('hex'),
-      apiKey: this.protected(() => this.secureStorage.decryptString(Buffer.from(config.encrypted!, 'base64'))),
+      apiKey: this.protected(() => this.secureStorage.decryptString(Buffer.from(config.encrypted, 'base64'))),
     };
   }
 

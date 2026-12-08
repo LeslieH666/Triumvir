@@ -6,6 +6,7 @@ export type {
   PreviewMessage,
   RenderImageMessage,
   RenderMessage,
+  RenderVideoMessage,
   PickRect,
 } from '../../../design-runtime/protocol';
 
@@ -26,6 +27,14 @@ export function isPreviewMessage(d: unknown): d is PreviewMessage {
   if (d.type === 'image-rendered') return finite(d.width) && finite(d.height);
   if (d.type === 'pick-layer') return d.layerId === null || typeof d.layerId === 'string';
   if (d.type === 'region') return typeof d.layerId === 'string' && isImageRect(d.rect);
+  if (d.type === 'video-frame') {
+    return (
+      typeof d.shotId === 'string' &&
+      Number.isInteger(d.frame) && (d.frame as number) >= 0 &&
+      Number.isInteger(d.frames) && (d.frames as number) > 0 &&
+      typeof d.playing === 'boolean'
+    );
+  }
   if (d.type === 'export-result') {
     return (
       typeof d.requestId === 'string' &&
