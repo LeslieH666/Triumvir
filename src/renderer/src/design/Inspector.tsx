@@ -3,7 +3,7 @@
  * 全部调用 @shared/design/adjust 生成「相对规格」的补丁，交给上层应用，不调用 Agent。
  */
 import { setColor, scaleFont, setComponentStyle, setDensity, setRadius, setSpaceUnit } from '@shared/design/adjust';
-import type { ColorTokens, ComponentStyles, DesignSpec, DesignTokens, Patch } from '@shared/design/types';
+import type { ColorTokens, ComponentStyles, DesignSpec, DesignTokens, Patch, SlideSpec } from '@shared/design/types';
 import { Section, Segmented } from '../ui';
 import { ZeroQuota } from './ZeroQuota';
 
@@ -38,7 +38,7 @@ const DENSITY: { value: DesignTokens['density']; label: string }[] = [
 ];
 
 interface Props {
-  spec: DesignSpec;
+  spec: DesignSpec | SlideSpec;
   /** 规格相对路径的补丁；mergeKey 相同的连续调整合并为一步撤销 */
   onPatch(patch: Patch, label: string, mergeKey?: string): void;
   onError?(message: string): void;
@@ -57,7 +57,11 @@ function Slider({ label, value, min, max, step = 1, unit = 'px', onChange }: { l
   );
 }
 
-export function Inspector({ spec, onPatch, onError }: Props): React.JSX.Element {
+export function Inspector({ spec: source, onPatch, onError }: Props): React.JSX.Element {
+  const slides = 'slides' in source;
+  const spec: DesignSpec = slides
+    ? { specVersion: source.specVersion, name: source.name, tokens: source.tokens, components: source.components, pages: [] }
+    : source;
   const t = spec.tokens;
   const run = (label: string, mergeKey: string | undefined, f: () => Patch): void => {
     try {
@@ -99,6 +103,7 @@ export function Inspector({ spec, onPatch, onError }: Props): React.JSX.Element 
       </Section>
       <Section title="组件风格">
         {(Object.keys(STYLE_OPTIONS) as (keyof ComponentStyles)[]).map((k) => {
+          if (slides && k === 'nav') return null;
           const o = STYLE_OPTIONS[k];
           return (
             <div key={k} className="dz-row">

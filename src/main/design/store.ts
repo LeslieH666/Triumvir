@@ -3,14 +3,18 @@ import { constants, existsSync, lstatSync } from 'node:fs';
 import { copyFile, lstat, mkdir, open, readFile, readdir, rename, rm, stat } from 'node:fs/promises';
 import { extname, isAbsolute, join } from 'node:path';
 import { z } from 'zod';
+import { isReviewableCard } from '@shared/design/review';
 import { applyPatch } from '@shared/design/patch';
-import { DESIGN_PROJECT_SCHEMA_VERSION, type AssetRef, type DesignProject, type DesignProjectSummary, type Patch, type VideoArtifact } from '@shared/design/types';
+import { DESIGN_PROJECT_SCHEMA_VERSION, type Annotation, type AssetRef, type DesignProject, type DesignProjectSummary, type DesignReview, type Patch, type VideoArtifact } from '@shared/design/types';
 import { writeJsonAtomic } from '../util/fsAtomic';
 import { DesignFailure } from './errors';
 import { assertBitmap, imageBytes, MAX_ASSET_BYTES, type RasterImage } from './image-bytes';
 import { assertEmbeddedBitmapSizes } from './image-svg';
 import { hasStaleVideoArtifacts } from './video-timeline';
 import { videoBytes, MAX_VIDEO_BYTES, type VideoBytes } from './video-bytes';
+import { sourceHash } from './paid-quote';
+import { normalizeBrand } from './p4-generate';
+import { recordReviewAuthors, reviewAuthors, reviewOwnership, reviewSourceHash, type ReviewContributor } from './review';
 import { MAX_LAYER_PROMPT, MAX_LAYER_SVG, patchSchema, projectSchema } from './schema';
 
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
@@ -22,6 +26,7 @@ type Migration = (document: Record<string, unknown>) => Record<string, unknown>;
 const migrations: ReadonlyMap<number, Migration> = new Map([
   [1, (document) => ({ ...document, schemaVersion: 2 })],
   [2, (document) => ({ ...document, schemaVersion: 3 })],
+  [3, (document) => ({ ...document, schemaVersion: 4 })],
 ]);
 
 const artifactReceipt = z.tuple([
@@ -30,6 +35,16 @@ const artifactReceipt = z.tuple([
 ]);
 const artifactHistory = z.array(artifactReceipt);
 type ArtifactReceipt = z.infer<typeof artifactReceipt>;
+
+const reviewAuthorHistory = z.array(z.tuple([
+  z.string().min(1).max(128), z.array(z.enum(['claude', 'codex', 'antigravity'])).min(1).max(3),
+])).refine((entries) => new Set(entries.map(([id]) => id)).size === entries.length);
+
+function inheritReviewAuthors(current: DesignProject, next: DesignProject, contributor?: ReviewContributor): void {
+  const edgeKey = ({ from, to }: DesignProject['edges'][number]) => JSON.stringify([from, to]);
+  const previousEdges = new Set(current.edges.map(edgeKey));
+  recordReviewAuthors(next, reviewAuthors(current), next.edges.filter((edge) => !previousEdges.has(edgeKey(edge))), contributor);
+}
 
 function* videoReceipts(project: DesignProject): Generator<ArtifactReceipt> {
   function receipt(cardId: string, shotId: string | null, kind: ArtifactReceipt[2], artifact: VideoArtifact): ArtifactReceipt {
@@ -41,6 +56,23 @@ function* videoReceipts(project: DesignProject): Generator<ArtifactReceipt> {
     for (const shot of card.timeline.shots) {
       if (shot.poster) yield receipt(card.id, shot.id, 'poster', shot.poster);
       if (shot.clip) yield receipt(card.id, shot.id, 'clip', shot.clip);
+    }
+  }
+}
+
+function reviewReceipt(cardId: string, review: DesignReview): string {
+  return sourceHash(['review', cardId, review.id, review.route, review.scores, review.suggestion, review.sourceHash, review.createdAt]);
+}
+
+function adoptionReceipt(cardId: string, annotation: Annotation): string {
+  return sourceHash(['adoption', cardId, annotation.id, annotation.sourceReviewId]);
+}
+
+function retainReviewReceipts(project: DesignProject, receipts: Set<string>): void {
+  for (const card of project.cards.filter(isReviewableCard)) {
+    for (const review of card.reviews ?? []) receipts.add(reviewReceipt(card.id, review));
+    for (const annotation of card.annotations ?? []) {
+      if (annotation.sourceReviewId) receipts.add(adoptionReceipt(card.id, annotation));
     }
   }
 }
@@ -70,7 +102,20 @@ function parseProject(document: unknown, code: string): DesignProject {
       if (layer.kind === 'svg') assertEmbeddedBitmapSizes(layer.svg);
     }
   }
-  return parsed.data;
+  const project: DesignProject = parsed.data;
+  project.cards = project.cards.map((card) => card.kind === 'brand' ? { ...card, spec: normalizeBrand(card.spec) } : card);
+  return project;
+}
+
+function activeReviews(project: DesignProject): DesignProject {
+  const owns = reviewOwnership(project);
+  project.cards = project.cards.map((card) => {
+    if (!isReviewableCard(card) || !card.reviews?.length) return card;
+    const hash = reviewSourceHash(project, card);
+    const reviews = card.reviews.filter((review) => review.sourceHash === hash && !owns(card.id, review.route.agent));
+    return { ...card, reviews };
+  });
+  return project;
 }
 
 export function migrateProject(document: unknown, steps: ReadonlyMap<number, Migration> = migrations): DesignProject {
@@ -118,9 +163,16 @@ export class DesignStore {
     return task;
   }
 
-  private persist(dir: string, project: DesignProject, issued = new Map<string, ArtifactReceipt>()): void {
+  private persist(dir: string, project: DesignProject, issued = new Map<string, ArtifactReceipt>(), reviewReceipts = new Set<string>()): void {
     for (const receipt of videoReceipts(project)) issued.set(JSON.stringify(receipt), receipt);
-    writeJsonAtomic(join(dir, 'project.json'), issued.size ? { ...project, videoArtifactHistory: [...issued.values()] } : project);
+    retainReviewReceipts(project, reviewReceipts);
+    const authors = reviewAuthors(project);
+    writeJsonAtomic(join(dir, 'project.json'), {
+      ...project,
+      ...(issued.size ? { videoArtifactHistory: [...issued.values()] } : {}),
+      ...(reviewReceipts.size ? { reviewHistory: [...reviewReceipts] } : {}),
+      ...(authors.size ? { reviewAuthors: [...authors] } : {}),
+    });
   }
 
   async list(): Promise<DesignProjectSummary[]> {
@@ -163,7 +215,7 @@ export class DesignStore {
     return (await this.readDocument(id)).project;
   }
 
-  private async readDocument(id: string): Promise<{ project: DesignProject; issued: Map<string, ArtifactReceipt> }> {
+  private async readDocument(id: string): Promise<{ project: DesignProject; issued: Map<string, ArtifactReceipt>; reviewReceipts: Set<string> }> {
     const raw = await readFile(join(this.directory(id), 'project.json'), 'utf8')
       .catch((error: NodeJS.ErrnoException) => {
         if (error.code === 'ENOENT') throw new DesignFailure('NOT_FOUND', '找不到该设计项目');
@@ -183,23 +235,45 @@ export class DesignStore {
       for (const receipt of parsed.data) issued.set(JSON.stringify(receipt), receipt);
       document = data;
     }
+    const reviewReceipts = new Set<string>();
+    if (document && typeof document === 'object' && 'reviewHistory' in document) {
+      const { reviewHistory, ...data } = document;
+      const parsed = z.array(z.string().regex(/^[0-9a-f]{64}$/)).safeParse(reviewHistory);
+      if (!parsed.success) throw new DesignFailure('INVALID_PROJECT', '互评签发记录无效');
+      for (const receipt of parsed.data) reviewReceipts.add(receipt);
+      document = data;
+    }
+    let authors: z.infer<typeof reviewAuthorHistory> | undefined;
+    if (document && typeof document === 'object' && 'reviewAuthors' in document) {
+      const { reviewAuthors, ...data } = document;
+      const parsed = reviewAuthorHistory.safeParse(reviewAuthors);
+      if (!parsed.success) throw new DesignFailure('INVALID_PROJECT', '互评作者记录无效');
+      authors = parsed.data;
+      document = data;
+    }
     const project = migrateProject(document);
     if (project.id !== id) throw new DesignFailure('INVALID_PROJECT', '设计项目 ID 与文件目录不一致');
+    // Projects saved before author tracking can recover the ancestry still in their graph.
+    recordReviewAuthors(project, new Map(authors), authors ? [] : project.edges);
+    activeReviews(project);
     // Earlier v3 projects have no history. Only their current backend-owned references can be seeded.
     for (const receipt of videoReceipts(project)) issued.set(JSON.stringify(receipt), receipt);
-    return { project, issued };
+    retainReviewReceipts(project, reviewReceipts);
+    return { project, issued, reviewReceipts };
   }
 
-  update(id: string, mutate: (project: DesignProject) => DesignProject): Promise<DesignProject> {
-    return this.updateDocument(id, mutate);
+  update(id: string, mutate: (project: DesignProject) => DesignProject, contributor?: ReviewContributor): Promise<DesignProject> {
+    return this.updateDocument(id, mutate, contributor);
   }
 
-  private updateDocument(id: string, mutate: (project: DesignProject, issued: ReadonlyMap<string, ArtifactReceipt>) => DesignProject) {
+  private updateDocument(id: string, mutate: (
+    project: DesignProject, issued: ReadonlyMap<string, ArtifactReceipt>, reviewReceipts: ReadonlySet<string>,
+  ) => DesignProject, contributor?: ReviewContributor) {
     const dir = this.directory(id);
     return this.serial(id, async () => {
-      const { project: current, issued } = await this.readDocument(id);
-      const next = this.nextRevision(current, mutate(current, issued));
-      this.persist(dir, next, issued);
+      const { project: current, issued, reviewReceipts } = await this.readDocument(id);
+      const next = this.nextRevision(current, mutate(current, issued, reviewReceipts), contributor);
+      this.persist(dir, next, issued, reviewReceipts);
       return next;
     });
   }
@@ -220,7 +294,7 @@ export class DesignStore {
       return { id, mime: asset.mime, file: join('assets', `${id}.${asset.extension}`) };
     });
     return this.serial(id, async () => {
-      const { project: current, issued } = await this.readDocument(id);
+      const { project: current, issued, reviewReceipts } = await this.readDocument(id);
       signal.throwIfAborted();
       const next = this.nextRevision(current, mutate(current, assets));
       const written: string[] = [];
@@ -236,7 +310,7 @@ export class DesignStore {
           }
         }
         signal.throwIfAborted();
-        this.persist(dir, next, issued);
+        this.persist(dir, next, issued, reviewReceipts);
         return { project: next, assets };
       } catch (error) {
         await Promise.allSettled(written.map((path) => rm(path, { force: true })));
@@ -246,7 +320,7 @@ export class DesignStore {
   }
 
   save(id: string, baseRev: number, patch: Patch): Promise<DesignProject> {
-    return this.updateDocument(id, (current, issued) => {
+    return this.updateDocument(id, (current, issued, reviewReceipts) => {
       assertRev(current, baseRev);
       const ops = patchSchema.safeParse(patch);
       if (!ops.success || ops.data.some(({ op, path }) =>
@@ -258,6 +332,25 @@ export class DesignStore {
         const filename = assetFilename(asset);
         if (!filename || !existsSync(join(this.directory(id), 'assets', filename))) {
           throw new DesignFailure('INVALID_ASSET', '设计素材尚未导入或文件已丢失');
+        }
+      }
+      inheritReviewAuthors(current, next);
+      const owns = reviewOwnership(next);
+      const previousCards = new Map(current.cards.filter(isReviewableCard).map((card) => [card.id, card]));
+      for (const card of next.cards.filter(isReviewableCard)) {
+        const previous = previousCards.get(card.id);
+        for (const review of card.reviews ?? []) {
+          if (!reviewReceipts.has(reviewReceipt(card.id, review))) {
+            throw new DesignFailure('INVALID_PATCH', '互评评分只能由后端写入');
+          }
+        }
+        for (const annotation of card.annotations ?? []) {
+          if (!annotation.sourceReviewId || reviewReceipts.has(adoptionReceipt(card.id, annotation))) continue;
+          const review = previous?.reviews?.find(({ id }) => id === annotation.sourceReviewId);
+          if (!review || review.suggestion !== annotation.text || review.sourceHash !== reviewSourceHash(next, card) ||
+              owns(card.id, review.route.agent)) {
+            throw new DesignFailure('INVALID_PATCH', '只能采纳当前方案的有效评审建议');
+          }
         }
       }
       const currentReceipts = new Set([...videoReceipts(current)].map((receipt) => JSON.stringify(receipt)));
@@ -351,7 +444,7 @@ export class DesignStore {
     return { path, mime: asset.mime, size: info.size };
   }
 
-  private nextRevision(current: DesignProject, next: DesignProject): DesignProject {
+  private nextRevision(current: DesignProject, next: DesignProject, contributor?: ReviewContributor): DesignProject {
     const validated = parseProject({ ...next, id: current.id, schemaVersion: current.schemaVersion,
       createdAt: current.createdAt, updatedAt: Date.now(), rev: current.rev + 1 }, 'INVALID_PROJECT');
     // 已落盘的早期 P2 图层可继续读取和保存；限制新增内容和实际修改。
@@ -371,6 +464,7 @@ export class DesignStore {
         }
       }
     }
-    return validated;
+    inheritReviewAuthors(current, validated, contributor);
+    return activeReviews(validated);
   }
 }

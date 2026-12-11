@@ -12,15 +12,17 @@ import { applyPatch, invertPatch } from '@shared/design/patch';
 import type {
   AssetRef,
   DesignError,
-  DesignOp,
+  DesignOperation,
   DesignProgress,
   DesignProject,
   DesignProjectSummary,
   DesignRoute,
   Patch,
   VideoProgressPhase,
+  WorkflowRun,
 } from '@shared/design/types';
 import { designApi } from './api';
+import { hideStaleReviews, isReviewable } from './p4Ops';
 import { rebasedVideoArtifactRemovals } from './videoOps';
 
 export interface UndoEntry {
@@ -34,7 +36,10 @@ export interface UndoEntry {
 
 export interface TaskInfo {
   taskId: string;
-  kind: DesignOp['kind'];
+  kind: DesignOperation['kind'];
+  projectId?: string;
+  operation?: DesignOperation;
+  cardIds?: string[];
   status: 'running' | 'done' | 'error';
   started: DesignRoute[];
   cards: number;
@@ -56,11 +61,12 @@ export interface DesignState {
   /** 有未提交或提交中的本地修改 */
   dirty: boolean;
   tasks: Record<string, TaskInfo>;
+  workflowRuns: Record<string, WorkflowRun>;
   /** 当前项目的资产库（listAssets）；null 表示尚未加载 */
   library: AssetRef[] | null;
 }
 
-const INITIAL: DesignState = { list: null, project: null, opening: null, error: null, undo: [], redo: [], dirty: false, tasks: {}, library: null };
+const INITIAL: DesignState = { list: null, project: null, opening: null, error: null, undo: [], redo: [], dirty: false, tasks: {}, workflowRuns: {}, library: null };
 let state: DesignState = INITIAL;
 const listeners = new Set<() => void>();
 
@@ -208,7 +214,7 @@ export function commit(patch: Patch, label: string, opts: { mergeKey?: string; u
   let inverse: Patch;
   try {
     inverse = invertPatch(p, patch);
-    next = applyPatch(p, patch);
+    next = hideStaleReviews(p, applyPatch(p, patch));
   } catch (e) {
     set({ error: message(e) });
     return false;
@@ -235,7 +241,7 @@ function replay(entry: UndoEntry, dir: 'undo' | 'redo'): boolean {
   if (!p) return false;
   const patch = dir === 'undo' ? entry.inverse : entry.forward;
   try {
-    const next = applyPatch(p, patch);
+    const next = hideStaleReviews(p, applyPatch(p, patch));
     pending.push(...patch);
     set({ project: next, dirty: true });
     scheduleSave();
@@ -305,14 +311,13 @@ async function merge(id: string, ops: Patch, attempt: number): Promise<void> {
   if (!r.ok) return set({ error: r.error.message });
   const server = r.value;
   try {
-    const mine = applyPatch(server, ops);
     const combined = [...ops, ...pending];
     const local = applyPatch(server, combined);
     const cleanup = rebasedVideoArtifactRemovals(server, local);
     // Send replayed and queued edits together so a later explicit removal or restore keeps its order.
     ops = [...combined, ...cleanup];
     pending = [];
-    set({ project: applyPatch(local, cleanup) });
+    set({ project: hideStaleReviews(server, applyPatch(local, cleanup)) });
   } catch {
     pending = [];
     set({ project: server, undo: [], redo: [], error: '项目已在别处更新，部分本地修改无法合并，已同步为最新版本' });
@@ -339,21 +344,26 @@ export const PRICE_CONFIRMATION_REQUIRED = 'PRICE_CONFIRMATION_REQUIRED';
  * 发起生成。confirmedToken：按量付费路线经用户确认后的报价凭据（estimate 返回的 confirmation.token）。
  * 调用前先 flush，确保 baseRev 是最新的。
  */
-export async function generate(op: DesignOp, confirmedToken?: string): Promise<GenerateOutcome> {
+export async function generate(op: DesignOperation, confirmedToken?: string, expectedProjectId = state.project?.id, expectedRev?: number): Promise<GenerateOutcome> {
   await flush();
   const p = state.project;
-  if (!p) return { ok: false, error: { code: 'NO_PROJECT', message: '没有打开的设计项目', retryable: false } };
+  if (!p || p.id !== expectedProjectId || state.opening) return { ok: false, error: { code: 'NO_PROJECT', message: '设计项目已切换', retryable: false } };
+  if (expectedRev !== undefined && expectedRev !== p.rev) {
+    const error = { code: 'CONFLICT', message: '项目内容已变更，请重新预估', retryable: true };
+    set({ error: error.message });
+    return { ok: false, error };
+  }
   const r = confirmedToken === undefined ? await designApi().generate(p.id, op, p.rev) : await designApi().generate(p.id, op, p.rev, confirmedToken);
   if (!r.ok) {
     if (r.error.code !== PRICE_CONFIRMATION_REQUIRED) set({ error: r.error.message });
     return { ok: false, error: r.error };
   }
-  const t: TaskInfo = { taskId: r.value.taskId, kind: op.kind, status: 'running', started: [], cards: 0, errors: [], ...taskTarget(op) };
+  const t: TaskInfo = { taskId: r.value.taskId, projectId: p.id, operation: op, kind: op.kind, status: 'running', started: [], cards: 0, cardIds: [], errors: [], ...taskTarget(op) };
   set({ tasks: { ...state.tasks, [t.taskId]: t } });
   return { ok: true, taskId: t.taskId };
 }
 
-function taskTarget(op: DesignOp): Pick<TaskInfo, 'target'> {
+function taskTarget(op: DesignOperation): Pick<TaskInfo, 'target'> {
   switch (op.kind) {
     case 'video-redo-shot':
     case 'video-render-shot':
@@ -385,13 +395,22 @@ function updateTask(taskId: string, f: (t: TaskInfo) => Partial<TaskInfo>): void
 const settled = (): boolean => !pending.length && !inflight;
 
 export function onProgress(e: DesignProgress): void {
+  if (e.type === 'workflow-progress') {
+    set({ workflowRuns: { ...state.workflowRuns, [e.projectId]: e.run } });
+    return;
+  }
   if (e.type === 'started') updateTask(e.taskId, (t) => ({ started: [...t.started, e.route] }));
   else if (e.type === 'error') {
     updateTask(e.taskId, (t) => ({ errors: [...t.errors, e.error.message] }));
     if (state.project?.id === e.projectId) set({ error: e.route ? `${AGENT_LABELS[e.route.agent]}：${e.error.message}` : e.error.message });
   }
   else if (e.type === 'done') updateTask(e.taskId, (t) => ({ status: t.errors.length && !t.cards ? 'error' : 'done' }));
-  else if (e.type === 'card' || e.type === 'image-card' || e.type === 'video-card') updateTask(e.taskId, (t) => ({ cards: t.cards + 1 }));
+  else if (e.type === 'card' || e.type === 'image-card' || e.type === 'video-card' || e.type === 'slides-card' || e.type === 'brand-card') {
+    updateTask(e.taskId, (t) => {
+      const cardIds = [...new Set([...(t.cardIds ?? []), e.card.id])];
+      return { cards: cardIds.length, cardIds };
+    });
+  }
   else if (e.type === 'video-progress') {
     updateTask(e.taskId, () => ({ video: { phase: e.phase, cardId: e.cardId, shotId: e.shotId, progress: e.progress } }));
   }
@@ -435,15 +454,33 @@ export function onProgress(e: DesignProgress): void {
       project: { ...p, rev: settled() ? Math.max(p.rev, e.rev) : p.rev, cards, assets: mergeAssets(p.assets, e.assets ?? []) },
       library: mergeAssets(state.library ?? [], e.assets ?? []),
     });
+  } else if (e.type === 'slides-card' || e.type === 'brand-card') {
+    const i = p.cards.findIndex((c) => c.id === e.card.id);
+    const cards = i < 0 ? [...p.cards, e.card] : p.cards.map((c, k) => k === i ? e.card : c);
+    const edge = e.type === 'slides-card' ? e.edge : undefined;
+    const edges = edge && !p.edges.some((x) => x.id === edge.id) ? [...p.edges, edge] : p.edges;
+    const assets = e.type === 'brand-card' ? e.assets : [];
+    set({
+      project: { ...p, rev: settled() ? Math.max(p.rev, e.rev) : p.rev, cards, edges, assets: mergeAssets(p.assets, assets) },
+      library: mergeAssets(state.library ?? [], assets),
+    });
+  } else if (e.type === 'review') {
+    if (e.rev < p.rev) return;
+    const cards = p.cards.map((c) => c.id === e.cardId && isReviewable(c) ? { ...c, reviews: e.reviews } : c);
+    const next = { ...p, cards, rev: settled() ? Math.max(p.rev, e.rev) : p.rev };
+    // 保存中的本地规格变更可能使同时到达的评审失效。保存后从主进程同步。
+    if (settled()) set({ project: next });
+    else void flush().then(() => refreshProject(p.id));
   } else if (e.type === 'brief') {
     // 简报与模拟数据一起生成，事件里只有简报：空闲时重新打开以取得模拟数据
-    if (settled()) {
-      void designApi()
-        .open(p.id)
-        .then((r) => {
-          if (r.ok && state.project?.id === p.id && settled()) set({ project: r.value });
-        });
-    }
-    set({ project: { ...p, brief: e.brief, rev: settled() ? Math.max(p.rev, e.rev) : p.rev } });
+    if (settled()) void refreshProject(p.id);
+    else void flush().then(() => refreshProject(p.id));
+    set({ project: hideStaleReviews(p, { ...p, brief: e.brief, rev: settled() ? Math.max(p.rev, e.rev) : p.rev }) });
   }
+}
+
+async function refreshProject(id: string): Promise<void> {
+  if (state.project?.id !== id || !settled()) return;
+  const r = await designApi().open(id);
+  if (r.ok && state.project?.id === id && settled() && r.value.rev >= state.project.rev) set({ project: r.value });
 }

@@ -1,3 +1,4 @@
+import { ReviewBadge } from '../Reviews';
 import { memo } from 'react';
 import type { Node, NodeProps } from '@xyflow/react';
 import type { VideoCard as Video, VideoShot } from '@shared/design/types';
@@ -53,6 +54,7 @@ export const VideoCardNode = memo(function VideoCardNode({ data, selected }: Nod
         </span>
         <Pill tone={card.origin === 'local' ? 'ok' : 'accent'}>{VIDEO_ORIGIN_LABELS[card.origin]}</Pill>
         <span className="dz-route">{timeline.aspectRatio}</span>
+        <ReviewBadge card={card} />
         {card.route && (
           <span className="dz-route" title="分镜作者">
             {routeLabel(card.route)}

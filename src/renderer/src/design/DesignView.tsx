@@ -3,7 +3,7 @@
  */
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import './design.css';
-import type { ExportFormat } from '@shared/design/types';
+import type { DesignExportFormat } from '@shared/design/types';
 import { Banner, Button, Icon, IconButton, Pill, Section, isComposing, usePersisted } from '../ui';
 import { hasModKey } from '../platform';
 import { designApi } from './api';
@@ -39,6 +39,10 @@ import {
   useDesign,
 } from './designStore';
 import { GenerateBar } from './GenerateBar';
+import { BrandPanel, CardNotes, SlidesPanel } from './P4Panels';
+import { ReviewControl, ReviewDetails } from './Reviews';
+import { WorkflowControl } from './WorkflowPanel';
+import { isReviewable } from './p4Ops';
 import { Inspector } from './Inspector';
 import { MixDialog } from './MixDialog';
 import { ZeroQuota } from './ZeroQuota';
@@ -53,7 +57,7 @@ import {
   specPatch,
 } from './ops';
 
-const EXPORT_LABELS: Record<ExportFormat, string> = { html: 'HTML 原型', react: 'React 项目', png: 'PNG 图片', svg: 'SVG 图片', mp4: 'MP4 视频', webm: 'WebM 视频' };
+const EXPORT_LABELS: Record<DesignExportFormat, string> = { html: 'HTML 原型', react: 'React 项目', png: 'PNG 图片', svg: 'SVG 图片', mp4: 'MP4 视频', webm: 'WebM 视频', pdf: 'PDF 幻灯片', 'tokens-json': '品牌 Tokens JSON' };
 
 const typingIn = (t: EventTarget | null): boolean =>
   t instanceof HTMLElement && (t.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(t.tagName));
@@ -76,11 +80,12 @@ export function DesignView({ active = true, sideCollapsed = false, footer, onOpe
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [target, setTarget] = useState<DesignTarget | null>(null);
   const [mixFor, setMixFor] = useState<string | null>(null);
-  const [exportResult, setExported] = useState<{ projectId: string; dir: string; format: ExportFormat } | null>(null);
+  const [exportResult, setExported] = useState<{ projectId: string; dir: string; files: string[]; label: string } | null>(null);
   const exported = exportResult?.projectId === project?.id ? exportResult : null;
   const [imageTarget, setImageTarget] = useState<ImageTarget | null>(null);
   const [imageTool, setImageTool] = useState<ImageTool>('pick');
   const [gen, setGenState] = useState<GenState>({ media: 'ui', imageMode: 'diverge', videoMode: 'diverge' });
+  const [slideTarget, setSlideTarget] = useState<{ cardId: string; slideId: string } | null>(null);
   const [videoTarget, setVideoTarget] = useState<VideoTarget | null>(null);
 
   useEffect(() => {
@@ -100,6 +105,7 @@ export function DesignView({ active = true, sideCollapsed = false, footer, onOpe
     setTarget(null);
     setImageTarget(null);
     setVideoTarget(null);
+    setSlideTarget(null);
     setExported(null);
   }, [project?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -107,13 +113,17 @@ export function DesignView({ active = true, sideCollapsed = false, footer, onOpe
   const candidate = findCandidate(project, selectedId);
   const image = findImage(project, selectedId);
   const video = findVideo(project, selectedId);
+  const slides = selected?.kind === 'slides' ? selected : undefined;
+  const brand = selected?.kind === 'brand' ? selected : undefined;
 
   // 选中图片卡片时操作坞切到「图片」，视频卡片切到「视频」，方案卡片切回「界面」
   useEffect(() => {
     if (image) setGenState((g) => (g.media === 'image' ? g : { ...g, media: 'image' }));
     else if (video) setGenState((g) => (g.media === 'video' ? g : { ...g, media: 'video' }));
+    else if (slides) setGenState((g) => (g.media === 'slides' ? g : { ...g, media: 'slides' }));
+    else if (brand) setGenState((g) => (g.media === 'brand' ? g : { ...g, media: 'brand' }));
     else if (candidate) setGenState((g) => (g.media === 'ui' ? g : { ...g, media: 'ui' }));
-  }, [image?.id, video?.id, candidate?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [image?.id, video?.id, candidate?.id, slides?.id, brand?.id]); // eslint-disable-line react-hooks/exhaustive-deps
   // 选中视频卡片时默认定位到第一个镜头；镜头被删除（或卡片被替换）后修正
   useEffect(() => {
     if (!video) return;
@@ -173,6 +183,8 @@ export function DesignView({ active = true, sideCollapsed = false, footer, onOpe
               setTarget((t) => (t && t.cardId !== id ? null : t));
               setImageTarget((t) => (t && t.cardId !== id ? null : t));
             },
+            slideTarget,
+            setSlideTarget,
             videoTarget,
             setVideoTarget,
             ...(onOpenApiSettings ? { openApiSettings: onOpenApiSettings } : {}),
@@ -186,7 +198,7 @@ export function DesignView({ active = true, sideCollapsed = false, footer, onOpe
             setGen: (g) => setGenState((cur) => ({ ...cur, ...g })),
           }
         : null,
-    [project, selectedId, target, imageTarget, imageTool, gen, videoTarget, onOpenApiSettings],
+    [project, selectedId, target, imageTarget, imageTool, gen, videoTarget, slideTarget, onOpenApiSettings],
   );
 
   /** 图层面板的本地修改：生成补丁后 commit，不调用 Agent */
@@ -199,12 +211,15 @@ export function DesignView({ active = true, sideCollapsed = false, footer, onOpe
     }
   };
 
-  const exportCard = async (format: ExportFormat): Promise<void> => {
-    const c = candidate ?? image ?? video;
+  const exportCard = async (format: DesignExportFormat): Promise<void> => {
+    const c = candidate ?? image ?? video ?? slides ?? brand;
     if (!project || !c) return;
     const r = await designApi().exportCard(project.id, c.id, format);
     if (!r.ok) return setDesignError(r.error.message);
-    if (r.value) setExported({ projectId: project.id, dir: r.value.dir, format });
+    if (r.value) {
+      const label = c.kind === 'slides' && format === 'html' ? 'HTML 幻灯片' : EXPORT_LABELS[format];
+      setExported({ projectId: project.id, ...r.value, label });
+    }
   };
 
   const newProject = async (): Promise<void> => {
@@ -236,7 +251,7 @@ export function DesignView({ active = true, sideCollapsed = false, footer, onOpe
                     onKeyDown={(e) => e.key === 'Enter' && void openProject(p.id)}
                   >
                     <span className="dz-project-name">{project?.id === p.id ? project.name : p.name}</span>
-                    <span className="muted small">{p.cardCount} 张</span>
+                    <span className="muted small">{project?.id === p.id ? project.cards.length : p.cardCount} 张</span>
                     <IconButton
                       size="sm"
                       icon="trash"
@@ -254,6 +269,16 @@ export function DesignView({ active = true, sideCollapsed = false, footer, onOpe
             {project && (
               <Section title="简报" className="dz-brief-section">
                 <BriefPanel project={project} />
+              </Section>
+            )}
+            {project && (
+              <Section title="项目设置">
+                <label className="dz-review-setting small">
+                  <input type="checkbox" checked={project.settings.crossReview} onChange={(e) => commit([
+                    { op: 'replace', path: '/settings/crossReview', value: e.target.checked },
+                  ], '调整交叉审美设置')} />
+                  发散完成后提示互评
+                </label>
               </Section>
             )}
             {project && <AssetLibrary />}
@@ -277,6 +302,8 @@ export function DesignView({ active = true, sideCollapsed = false, footer, onOpe
               />
               <span className={`save-state ${s.dirty ? 'dirty' : 'saved'}`}>{s.dirty ? '保存中' : '已保存'}</span>
               <span className="dz-spacer" />
+              <ReviewControl key={`review:${project.id}`} project={project} />
+              <WorkflowControl key={`workflow:${project.id}`} project={project} />
               <IconButton size="sm" icon="rotate" label="撤销" className="dz-undo" disabled={!s.undo.length} onClick={undo} />
               <IconButton size="sm" icon="rotate" label="重做" className="dz-redo" disabled={!s.redo.length} onClick={redo} />
               <Button
@@ -295,16 +322,17 @@ export function DesignView({ active = true, sideCollapsed = false, footer, onOpe
             {(s.error || exported) && (
               <div className="dz-banners">
                 {s.error && (
-                  <Banner onClose={() => setDesignError(null)}>
+                  <Banner className="dz-banner" onClose={() => setDesignError(null)}>
                     {s.error}
                   </Banner>
                 )}
                 {exported && (
-                  <Banner tone="ok" onClose={() => setExported(null)}>
-                    已导出 {EXPORT_LABELS[exported.format]}：{exported.dir}
+                  <Banner tone="ok" className="dz-banner dz-export-result" onClose={() => setExported(null)}>
+                    <span>已导出 {exported.label}：{exported.dir}</span>{' '}
                     <Button size="sm" variant="link" onClick={() => void window.hub.openPath(exported.dir, '.').catch(() => undefined)}>
                       打开
                     </Button>
+                    {exported.files.length > 0 && <div className="dz-export-files">{exported.files.join('、')}</div>}
                   </Banner>
                 )}
               </div>
@@ -319,7 +347,7 @@ export function DesignView({ active = true, sideCollapsed = false, footer, onOpe
           <div className="dz-welcome">
             <Icon name="image" size={28} />
             <div className="dz-empty-title">设计</div>
-            <p className="muted small">写下需求，让各家先发散出方向（界面、图片或视频分镜）；再点选区块批注、收敛变体，本地微调和混搭 0 额度。</p>
+            <p className="muted small">写下需求，让各家先发散出方向（界面、图片、视频、幻灯片或品牌）；再点选区块批注、收敛变体，本地微调和混搭 0 额度。</p>
             <Button variant="primary" icon="plus" onClick={() => void newProject()}>
               新建设计项目
             </Button>
@@ -328,10 +356,10 @@ export function DesignView({ active = true, sideCollapsed = false, footer, onOpe
       </div>
 
       {project && selected && (
-        <aside className={`dz-panel ${video ? 'is-wide' : ''}`} aria-label="卡片设置">
+        <aside className={`dz-panel ${video || slides ? 'is-wide' : ''}`} aria-label="卡片设置">
           <div className="dz-panel-head">
             <span className="dz-panel-title">
-              {selected.kind === 'candidate'
+              {selected.kind === 'candidate' || selected.kind === 'slides' || selected.kind === 'brand'
                 ? selected.spec.name
                 : selected.kind === 'image' || selected.kind === 'video'
                   ? selected.name
@@ -389,9 +417,10 @@ export function DesignView({ active = true, sideCollapsed = false, footer, onOpe
                         type="button"
                         className="dz-note-target"
                         title="选中该区块"
+                        disabled={!a.path}
                         onClick={() => setTarget({ cardId: candidate.id, path: a.path })}
                       >
-                        {blockLabel(candidate.spec, a.path)}
+                        {a.path ? blockLabel(candidate.spec, a.path) : '整张卡片'}
                       </button>
                       <div className="dz-note-text">{a.text}</div>
                       <div className="dz-note-actions">
@@ -490,6 +519,18 @@ export function DesignView({ active = true, sideCollapsed = false, footer, onOpe
               />
             </>
           )}
+          {slides && <SlidesPanel key={`slides:${slides.id}`} project={project} card={slides}
+            slideId={slideTarget?.cardId === slides.id ? slideTarget.slideId : undefined}
+            onSelect={(slideId) => setSlideTarget({ cardId: slides.id, slideId })}
+            onRefine={(slideId) => {
+              setSlideTarget({ cardId: slides.id, slideId });
+              setGenState((g) => ({ ...g, media: 'slides', slidesMode: 'refine' }));
+            }}
+            onExport={(format) => void exportCard(format)} />}
+          {brand && <BrandPanel key={`brand:${brand.id}`} project={project} card={brand} onExport={(format) => void exportCard(format)} />}
+          {isReviewable(selected) && <ReviewDetails key={`reviews:${selected.id}`} project={project} card={selected} />}
+          {isReviewable(selected) && selected.kind !== 'candidate' && selected.kind !== 'slides' &&
+            <CardNotes key={`notes:${selected.id}`} project={project} card={selected} />}
           <div className="dz-panel-foot">
             <ZeroQuota />
             <span className="dz-spacer" />

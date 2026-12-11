@@ -1,3 +1,4 @@
+import { ReviewBadge } from '../Reviews';
 import { memo, useMemo, useRef } from 'react';
 import type { Node, NodeProps } from '@xyflow/react';
 import type { ImageCard as Image } from '@shared/design/types';
@@ -66,6 +67,7 @@ export const ImageCardNode = memo(function ImageCardNode({ data, selected }: Nod
           {card.name}
         </span>
         <Pill tone={card.origin === 'local' ? 'ok' : 'accent'}>{IMAGE_ORIGIN_LABELS[card.origin]}</Pill>
+        <ReviewBadge card={card} />
         {card.route && (
           <span className="dz-route" title="生成通道">
             {routeLabel(card.route)}

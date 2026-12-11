@@ -9,11 +9,11 @@ import type {
 } from '@shared/design/types';
 import type { AgentId } from '@shared/types';
 import type { AgentAdapter } from '../agents/types';
-import { DesignFailure, designError } from './errors';
+import { DesignFailure, designAgentFailure, designError } from './errors';
 import { imageApiCost, openAiSize, requestApiImage, type ImageApiSettings, type ResolvedImageApi } from './image-api';
 import { imageBytes, imageDataUrl, type RasterImage } from './image-bytes';
 import { subscriptionImage } from './image-subscription';
-import { assertSketchSvg, safeSvg } from './image-svg';
+import { STATIC_SVG_RULES, assertSketchSvg, imageVectorModel, safeSvg } from './image-svg';
 import { PaidQuotes } from './paid-quote';
 import { imageOpSchema } from './schema';
 import { type DesignStore } from './store';
@@ -98,6 +98,13 @@ function parseImageOperation(input: unknown): ImageDesignOp {
   return op.kind === 'image-diverge' ? { ...op, referenceAssetIds: [...new Set(op.referenceAssetIds)] } : op;
 }
 
+export function assertImageRoute(route: DesignRoute, vector?: boolean, local = false): void {
+  if (providers[route.agent] !== route.provider || (vector === false && route.agent === 'claude' && !local) ||
+      (!local && vector !== undefined && route.channel === 'api' && (route.provider === 'anthropic' || vector))) {
+    throw new DesignFailure('INVALID_ROUTE', '当前所选 Agent 或通道不支持此图片操作（例如 Claude 仅支持纯代码）');
+  }
+}
+
 function isLocalTextRedo(project: DesignProject, op: ImageDesignOp): boolean {
   if (op.kind !== 'image-redo-layer') return false;
   const parent = project.cards.find((card) => card.id === op.parentCardId);
@@ -112,10 +119,10 @@ export class ImageGenerator {
     private readonly settings?: ImageApiSettings, private readonly sendApi = requestApiImage,
   ) {}
 
-  estimate(project: DesignProject, input: unknown): DesignEstimate[] {
+  estimate(project: DesignProject, input: unknown, issueConfirmation = true): DesignEstimate[] {
     const work = this.prepare(project, parseImageOperation(input));
     const prices = work.jobs.map(({ api, estimate }) => ({ estimate, credentialVersion: api?.credentialVersion }));
-    if (!work.jobs.some((job) => job.api)) return prices.map(({ estimate }) => estimate);
+    if (!issueConfirmation || !work.jobs.some((job) => job.api)) return prices.map(({ estimate }) => estimate);
     const confirmation = this.quotes.issue(project, work.op, prices);
     return work.jobs.map(({ api, estimate }) => api ? { ...estimate, confirmation } : estimate);
   }
@@ -158,16 +165,13 @@ export class ImageGenerator {
       const { route, mode } = choice;
       const vector = mode === 'svg-only' || (op.kind === 'image-redo-layer' && layer?.kind === 'svg');
       const local = op.kind === 'image-redo-layer' && layer?.kind === 'text';
-      if (providers[route.agent] !== route.provider || (route.agent === 'claude' && !vector && !local) ||
-          (!local && route.channel === 'api' && (route.provider === 'anthropic' || vector))) {
-        throw new DesignFailure('INVALID_ROUTE', '当前所选 Agent 或通道不支持此图片操作（例如 Claude 仅支持纯代码）');
-      }
+      assertImageRoute(route, vector, local);
       if (choice.mode === 'sketch-to-image') assertSketchSvg(choice.sketchSvg);
       const api = !local && route.channel === 'api' && route.provider !== 'anthropic'
         ? this.settings?.resolve(route.provider, route.model) : undefined;
       if (!local && route.channel === 'api' && !api) throw new DesignFailure('API_KEY_REQUIRED', '请先前往「设置 → 图片 API」配置图片 API 密钥');
       const actual = { ...route, channel: local ? 'subscription' as const : route.channel, model: api?.model ?? (local ? 'local' : vector
-        ? route.model ?? (route.agent === 'claude' ? 'sonnet' : route.agent === 'codex' ? 'gpt-6.2-astra' : 'flash')
+        ? imageVectorModel(route)
         : route.agent === 'codex' ? route.model ?? 'gpt-6.2-astra' : 'gemini-3.1-flash-image') };
       const size = op.kind === 'image-diverge' ? op.size : op.kind === 'image-inpaint'
         ? { width: op.region.width, height: op.region.height }
@@ -360,13 +364,13 @@ export class ImageGenerator {
       for await (const event of this.adapters[job.route.agent].run({
         prompt: (job.prompt + (previous ? `\n原图层 SVG：\n${previous.slice(0, MAX_HISTORY_PROMPT)}` : '')).slice(0, MAX_PROVIDER_PROMPT), cwd, model: job.route.model, readOnly: true,
       }, { signal, mcpUrl: '', textOnly: true, systemPromptAppend:
-        '请只返回一个带 viewBox 的静态 SVG，使用路径、基本形状和 SVG 文本。无需 Markdown，不使用脚本、样式表或外部素材。' })) {
+        '请只返回一个静态 SVG，无需 Markdown。' + STATIC_SVG_RULES })) {
         if (event.kind === 'tool') throw new DesignFailure('UNEXPECTED_TOOL', 'SVG 设计会话尝试使用外部工具');
         if (event.kind === 'done') output = event.output;
       }
     } catch (error) {
       if (error instanceof DesignFailure) throw error;
-      throw new DesignFailure('AGENT_FAILED', 'SVG 设计通道调用失败，请检查登录状态和额度', true);
+      throw designAgentFailure(error, 'SVG 设计通道调用失败，请检查登录状态和额度');
     }
     return svgResponse(output);
   }

@@ -29,6 +29,7 @@ import { addReferencePatch, cardHeight, cardWidth, moveCardPatch } from './ops';
 import { CandidateCardNode } from './cards/CandidateCard';
 import { RefImageCardNode } from './cards/RefImageCard';
 import { ComponentCardNode } from './cards/ComponentCard';
+import { SlidesCardNode, BrandCardNode } from './cards/P4Cards';
 import { GroupNode } from './cards/GroupNode';
 
 const nodeTypes: NodeTypes = {
@@ -38,6 +39,8 @@ const nodeTypes: NodeTypes = {
   group: GroupNode,
   image: ImageCardNode,
   video: VideoCardNode,
+  slides: SlidesCardNode,
+  brand: BrandCardNode,
 } as NodeTypes;
 
 type CardNode = Node<{ card: DesignCard }>;
@@ -204,7 +207,7 @@ function Inner(): React.JSX.Element {
       {project.cards.length === 0 && (
         <div className="dz-empty">
           <div className="dz-empty-title">画布还是空的</div>
-          <div className="muted small">界面设计请先在左侧整理简报再「发散」；图片、视频可直接切到底部「图片」「视频」输入需求，也可拖入参考图。</div>
+          <div className="muted small">界面设计请先在左侧整理简报再「发散」；图片、视频、幻灯片和品牌可在底部选择媒介并输入需求，也可拖入参考图。</div>
         </div>
       )}
     </div>

@@ -1,6 +1,6 @@
 import type { UiDesignOp } from '@shared/design/types';
 
-const SPEC_RULES = `P1 DesignSpec：
+export const SPEC_RULES = `P1 DesignSpec：
 - specVersion=1；name 为方向名，rationale 可选。
 - tokens: mode=light|dark；color 包含 bg,surface,surfaceAlt,border,text,textMuted,primary,primaryText,accent,positive,negative,warning，均为 #rrggbb。
 - font: family、mono 为系统字体栈（推荐 system-ui 和 ui-monospace），baseSize 12–18、scale 1.1–1.5、weightRegular 和 weightBold 为 100–900 的整数。

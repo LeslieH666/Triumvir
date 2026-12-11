@@ -1,3 +1,4 @@
+import { ReviewBadge } from '../Reviews';
 import { memo, useState } from 'react';
 import { useViewportStore, type Node, type NodeProps } from '@xyflow/react';
 import type { CandidateCard as Candidate, DesignSpec } from '@shared/design/types';
@@ -50,6 +51,7 @@ export const CandidateCardNode = memo(function CandidateCardNode({ data, selecte
           {card.spec.name}
         </span>
         <Pill tone={card.origin === 'local' || card.origin === 'mix' ? 'ok' : 'accent'}>{ORIGIN_LABELS[card.origin]}</Pill>
+        <ReviewBadge card={card} />
         {card.route && (
           <span className="dz-route" title="生成通道">
             {routeLabel(card.route)}

@@ -1,10 +1,11 @@
 import { existsSync, statSync } from 'node:fs';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { homedir } from 'node:os';
 import { join, posix, win32 } from 'node:path';
 import { createInterface } from 'node:readline';
 import { Codex, type ThreadEvent, type ThreadOptions } from '@openai/codex-sdk';
 import type { AgentEvent, AgentHealth, TaskSpec } from '@shared/types';
+import { CodexDesignError } from './codex-diagnostic';
 import { locateCli, type CliLocateResult } from './cliLocator';
 import { collaborationPreamble, omitEnvironmentKeys, type AgentAdapter, type RunContext } from './types';
 
@@ -134,7 +135,9 @@ export class CodexAdapter implements AgentAdapter {
   async *run(task: TaskSpec, ctx: RunContext): AsyncIterable<AgentEvent> {
     const { found } = await this.locate();
     if (!found) {
-      throw new Error('本机找不到 Codex。请先安装，或在左侧 Agent 面板选择已有路径。');
+      const message = '本机找不到 Codex。请先安装，或在左侧 Agent 面板选择已有路径。';
+      if (ctx.textOnly || ctx.designImage) throw new CodexDesignError(message);
+      throw new Error(message);
     }
     if (ctx.textOnly || ctx.designImage) {
       const events = designEvents(found.path, task, ctx);
@@ -241,16 +244,41 @@ async function* translateEvents(
   yield { kind: 'done', output: lastMessage, sessionId: threadId ?? fallbackId() };
 }
 
+const authStorage = 'cli_auth_credentials_store="auto"';
+
+async function assertCodexSubscription(bin: string, cwd: string, env: NodeJS.ProcessEnv, signal: AbortSignal): Promise<void> {
+  // Use the same credential storage and scrubbed environment as exec. New CLIs reject force_login_method via -c.
+  const output = await new Promise<string>((resolve, reject) => {
+    execFile(bin, ['login', 'status', '--config', authStorage], {
+      cwd, env, signal, windowsHide: true, timeout: 5000, maxBuffer: 16_384,
+    }, (error, stdout, stderr) => {
+      if (error) {
+        reject(new CodexDesignError('无法确认 Codex 的 ChatGPT 订阅登录', [stderr, stdout, stderr || stdout ? '' : error.message]));
+      } else {
+        resolve(stdout + '\n' + stderr);
+      }
+    });
+  }).catch((error: unknown) => {
+    signal.throwIfAborted();
+    throw error;
+  });
+  signal.throwIfAborted();
+  if (!/^Logged in using ChatGPT\s*$/im.test(output)) {
+    throw new CodexDesignError('Codex 设计需要使用 ChatGPT 登录', [output]);
+  }
+}
+
 // SDK 不暴露忽略用户配置、临时会话或 windowsHide；设计模式仍复用同一本机 CLI 和事件适配。
 async function* designEvents(bin: string, task: TaskSpec, ctx: RunContext): AsyncIterable<ThreadEvent> {
   ctx.signal.throwIfAborted();
   const env = omitEnvironmentKeys(buildCodexEnv(bin) ?? process.env,
-    ['OPENAI_API_KEY', 'CODEX_API_KEY', 'OPENAI_BASE_URL', 'CODEX_BASE_URL']);
+    ['OPENAI_API_KEY', 'CODEX_API_KEY', 'OPENAI_BASE_URL', 'CODEX_BASE_URL', 'CODEX_ACCESS_TOKEN', 'CHATGPT_ACCESS_TOKEN']);
+  await assertCodexSubscription(bin, task.cwd, env, ctx.signal);
   const disabled = ['shell_tool', 'unified_exec', 'apps', 'plugins', 'hooks', 'multi_agent', 'view_image'];
   const args = [
     'exec', '--json', '--ephemeral', '--ignore-user-config', '--ignore-rules', '--skip-git-repo-check',
     '--sandbox', 'read-only', '--config', 'approval_policy="never"', '--config', 'web_search="disabled"',
-    '--config', 'force_login_method="chatgpt"',
+    '--config', authStorage,
     ctx.designImage ? '--enable' : '--disable', 'image_generation',
     ...(ctx.designImage?.referencePaths.flatMap((file) => ['--image', file]) ?? []),
     ...disabled.flatMap((feature) => ['--disable', feature]),
@@ -297,8 +325,8 @@ async function* designEvents(bin: string, task: TaskSpec, ctx: RunContext): Asyn
     const { code, signal } = await exited;
     ctx.signal.throwIfAborted();
     if (code !== 0 || turnError || processError) {
-      const details = [processError?.message, turnError, stderr.trim()].filter(Boolean).join('\n');
-      throw new Error(`Codex 设计会话退出（${code ?? signal ?? '无退出码'}）${details ? `：${details}` : ''}`);
+      throw new CodexDesignError(`Codex 设计会话退出（${code ?? signal ?? '无退出码'}）`,
+        [processError?.message ?? '', turnError ?? '', stderr]);
     }
   } finally {
     lines.close();

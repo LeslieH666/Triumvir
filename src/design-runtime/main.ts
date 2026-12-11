@@ -8,6 +8,8 @@ import {
   isRenderImageMessage,
   isRenderMessage,
   isRenderVideoMessage,
+  isSlidesInput,
+  isRenderBrandMessage,
   type DesignBoot,
   type PreviewMessage,
   type RenderMessage,
@@ -17,6 +19,8 @@ import type { MeasureText } from './image/compose';
 import { createImageStage, type ImageStage } from './image/stage';
 import { installVirtualClock, type VirtualClock } from './video/clock';
 import { createVideoStage, type VideoStage } from './video/stage';
+import { renderSlides } from './slides';
+import { renderBrand } from './brand';
 
 /** 主进程在隔离窗口里导出图片时调用（executeJavaScript）：等 ready 后取 svg() / png() */
 export interface DesignImageHandle {
@@ -44,6 +48,7 @@ declare global {
     __DESIGN_BOOT__?: DesignBoot;
     __DESIGN_IMAGE__?: DesignImageHandle;
     __DESIGN_VIDEO__?: DesignVideoHandle;
+    __DESIGN_SLIDES__?: { ready: Promise<void> };
   }
 }
 
@@ -104,6 +109,20 @@ export function startPreview(win: Window, root: HTMLElement, opts: PreviewOption
   const onMessage = (e: MessageEvent): void => {
     // 防伪：只接受父窗口（应用）发来的消息
     if (!embedded || e.source !== win.parent) return;
+    if (e.data?.type === 'render-slides' && isSlidesInput(e.data) && e.data.mode === 'preview') {
+      last = null;
+      dropImage();
+      dropVideo();
+      void renderSlides(root, e.data);
+      return;
+    }
+    if (isRenderBrandMessage(e.data)) {
+      last = null;
+      dropImage();
+      dropVideo();
+      renderBrand(root, e.data.spec, e.data.assets);
+      return;
+    }
     if (isRenderVideoMessage(e.data)) {
       last = null;
       void videoStage().render(e.data);
@@ -158,7 +177,9 @@ export function startPreview(win: Window, root: HTMLElement, opts: PreviewOption
   root.addEventListener('click', onClick, true);
 
   const boot = win.__DESIGN_BOOT__;
-  if (boot && typeof boot === 'object' && boot.video && typeof boot.video === 'object') {
+  if (boot && isSlidesInput(boot.slides)) {
+    win.__DESIGN_SLIDES__ = { ready: renderSlides(root, boot.slides) };
+  } else if (boot && typeof boot === 'object' && boot.video && typeof boot.video === 'object') {
     const v = boot.video;
     const msg = { type: 'render-video' as const, format: v.format, shot: v.shot, assets: v.assets ?? {}, frame: v.frame ?? 0, overlays: v.overlays === true };
     if (isRenderVideoMessage(msg)) {

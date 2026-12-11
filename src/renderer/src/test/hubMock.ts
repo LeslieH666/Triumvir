@@ -84,6 +84,13 @@ export function createDesignMock(project: DesignProject = emptyDesignProject(), 
     setImageApiConfig: vi.fn(async (input: { provider: 'openai' | 'google'; model: string; apiKey?: string | null }) =>
       ok({ provider: input.provider, model: input.model, hasApiKey: typeof input.apiKey === 'string' })),
     exportCard: vi.fn(async () => ok(null)),
+    listWorkflowPresets: vi.fn(async () => ok([])),
+    getWorkflowRun: vi.fn(async () => ok(null)),
+    saveWorkflowPreset: vi.fn(),
+    removeWorkflowPreset: vi.fn(),
+    estimateWorkflow: vi.fn(),
+    startWorkflow: vi.fn(),
+    controlWorkflow: vi.fn(),
     ...overrides,
     emit: (p: DesignProgress) => listeners.forEach((l) => l(p)),
   };

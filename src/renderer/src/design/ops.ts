@@ -42,6 +42,10 @@ export const cardHeight = (c: DesignCard): number =>
   c.h ??
   (c.kind === 'video'
     ? Math.round(videoCardHeight(c))
+    : c.kind === 'slides'
+    ? CARD_HEAD_H + 20 + Math.ceil(c.spec.slides.length / 3) * (((cardWidth(c) - 32) / 3) * (c.spec.aspectRatio === '4:3' ? 3 / 4 : 9 / 16) + 26)
+    : c.kind === 'brand'
+    ? CARD_HEAD_H + Math.round(cardWidth(c) * 0.7)
     : c.kind === 'candidate'
     ? CARD_HEAD_H + Math.round((PREVIEW_H * cardWidth(c)) / PREVIEW_W)
     : c.kind === 'image'
@@ -188,17 +192,19 @@ export function addAnnotationPatch(p: DesignProject, cardId: string, path: strin
 
 export function removeAnnotationPatch(p: DesignProject, cardId: string, annotationId: string): Patch {
   const i = cardIndex(p, cardId);
-  const c = p.cards[i] as CandidateCard;
-  const j = c.annotations.findIndex((a) => a.id === annotationId);
+  const c = p.cards[i];
+  const notes = 'annotations' in c ? c.annotations ?? [] : [];
+  const j = notes.findIndex((a) => a.id === annotationId);
   return j < 0 ? [] : [{ op: 'remove', path: `/cards/${i}/annotations/${j}` }];
 }
 
 export function resolveAnnotationPatch(p: DesignProject, cardId: string, annotationId: string, resolved: boolean): Patch {
   const i = cardIndex(p, cardId);
-  const c = p.cards[i] as CandidateCard;
-  const j = c.annotations.findIndex((a) => a.id === annotationId);
+  const c = p.cards[i];
+  const notes = 'annotations' in c ? c.annotations ?? [] : [];
+  const j = notes.findIndex((a) => a.id === annotationId);
   if (j < 0) return [];
-  const has = c.annotations[j].resolved !== undefined;
+  const has = notes[j].resolved !== undefined;
   return [{ op: has ? 'replace' : 'add', path: `/cards/${i}/annotations/${j}/resolved`, value: resolved }];
 }
 

@@ -5,7 +5,7 @@
  * 注意：renderer 只能从这里 import type；运行时代码不能被主界面引用，否则构建会拆出共享 chunk，
  * preview 脚本就不再是自包含的普通脚本。iframe → 应用方向的校验在 renderer/design/previewMessages.ts。
  */
-import type { DesignSpec, ImageComposition, ImageRect, MockData, VideoFormat, VideoShot } from '@shared/design/types';
+import type { BrandSpec, SlidesRenderInput, DesignSpec, ImageComposition, ImageRect, MockData, VideoFormat, VideoShot } from '@shared/design/types';
 
 export interface RenderMessage {
   type: 'render';
@@ -62,7 +62,15 @@ export interface RenderVideoMessage {
   overlays?: boolean;
 }
 
-export type ParentMessage = RenderMessage | RenderImageMessage | ExportImageMessage | RenderVideoMessage;
+export type RenderSlidesMessage = { type: 'render-slides' } & Extract<SlidesRenderInput, { mode: 'preview' }>;
+
+export interface RenderBrandMessage {
+  type: 'render-brand';
+  spec: BrandSpec;
+  assets: Record<string, string>;
+}
+
+export type ParentMessage = RenderMessage | RenderImageMessage | ExportImageMessage | RenderVideoMessage | RenderSlidesMessage | RenderBrandMessage;
 
 export type PreviewMessage =
   | { type: 'ready' }
@@ -79,6 +87,7 @@ export type PreviewMessage =
 
 export interface DesignBoot {
   spec?: DesignSpec;
+  slides?: SlidesRenderInput;
   mockData?: MockData;
   pageId?: string;
   /** 图片：主进程在隔离窗口里按原尺寸渲染，再调用 window.__DESIGN_IMAGE__ 取得 SVG / PNG */
@@ -125,3 +134,20 @@ export function isRenderVideoMessage(d: unknown): d is RenderVideoMessage {
 }
 
 export { isRect as isImageRect };
+
+export function isSlidesInput(d: unknown): d is SlidesRenderInput {
+  if (!isObj(d) || !isObj(d.spec) || !isObj(d.assets)) return false;
+  if (d.spec.aspectRatio !== '16:9' && d.spec.aspectRatio !== '4:3') return false;
+  if (!Array.isArray(d.spec.slides) || !d.spec.slides.every((page) =>
+    isObj(page) && typeof page.id === 'string' && typeof page.title === 'string' && Array.isArray(page.blocks))) return false;
+  return d.mode === 'document' || d.mode === 'print' || (d.mode === 'preview' && typeof d.slideId === 'string');
+}
+
+export function isRenderBrandMessage(d: unknown): d is RenderBrandMessage {
+  if (!isObj(d) || d.type !== 'render-brand' || !isObj(d.spec) || !isObj(d.assets)) return false;
+  const { spec } = d;
+  return typeof spec.name === 'string' && isObj(spec.logo) &&
+    ((spec.logo.kind === 'asset' && typeof spec.logo.assetId === 'string') || (spec.logo.kind === 'svg' && typeof spec.logo.svg === 'string')) &&
+    isObj(spec.palette) && isObj(spec.fonts) &&
+    Array.isArray(spec.examples) && spec.examples.every((example) => isObj(example) && isObj(example.composition) && Array.isArray(example.composition.layers));
+}

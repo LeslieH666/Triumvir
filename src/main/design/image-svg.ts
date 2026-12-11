@@ -1,7 +1,18 @@
 import { parseFragment, type DefaultTreeAdapterTypes } from 'parse5';
+import type { DesignRoute } from '@shared/design/types';
 import { DesignFailure } from './errors';
 import { assertBitmap } from './image-bytes';
 import { MAX_LAYER_SVG } from './schema';
+
+export const STATIC_SVG_RULES = 'SVG 需带 viewBox，使用静态路径、基本形状和 SVG 文本，不使用脚本、样式表或外部素材。';
+
+const vectorDefaults: Record<DesignRoute['agent'], string> = {
+  claude: 'sonnet', codex: 'gpt-6.2-astra', antigravity: 'flash',
+};
+
+export function imageVectorModel(route: DesignRoute): string {
+  return route.model ?? vectorDefaults[route.agent];
+}
 
 const svgNs = 'http://www.w3.org/2000/svg';
 const tags = new Set([

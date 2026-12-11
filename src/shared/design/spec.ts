@@ -18,7 +18,7 @@ const id = z.string().min(1).max(128).refine((value) => value === value.trim() &
 const weight = z.number().int().min(100).max(900);
 const radius = z.number().min(0).max(64);
 
-const blockSchema: z.ZodType<Block> = z.strictObject({
+export const blockSchema: z.ZodType<Block> = z.strictObject({
   id,
   type: z.enum([
     'header', 'kpi-row', 'line-chart', 'area-chart', 'candle-chart', 'bar-chart', 'donut', 'table',

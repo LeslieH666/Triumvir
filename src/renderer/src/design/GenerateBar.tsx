@@ -9,6 +9,8 @@ import type {
   DesignChannel,
   DesignEstimate,
   DesignOp,
+  DesignOperation,
+  SlideSpec,
   DesignProject,
   DesignRoute,
   ImageCard,
@@ -100,7 +102,7 @@ export function buildOp(
   if (!card) return { reason: '先选中一张方案卡片' };
   if (mode === 'refine') {
     const path = target?.cardId === card.id ? target.path : '/pages/0';
-    const annotationIds = card.annotations.filter((a) => !a.resolved && (a.path === path || a.path.startsWith(`${path}/`))).map((a) => a.id);
+    const annotationIds = card.annotations.filter((a) => !a.resolved && (a.path === '' || a.path === path || a.path.startsWith(`${path}/`))).map((a) => a.id);
     return { op: { kind: 'refine', parentCardId: card.id, path, annotationIds, variants, routes } };
   }
   if (!pageId) return { reason: '所有简报页面都已生成' };
@@ -212,11 +214,15 @@ function useSketchSvg(project: DesignProject, image: ImageCard | undefined, need
 export function GenerateBar({ project, card, target }: Props): React.JSX.Element {
   const { map } = useLocalAvailability();
   const { tasks } = useDesign();
-  const { gen, setGen, imageTarget, selectedId, videoTarget } = useDesignCtx();
+  const { gen, setGen, imageTarget, selectedId, videoTarget, slideTarget } = useDesignCtx();
   const media: GenMedia = gen.media;
   const videoMode: VideoGenMode = gen.videoMode ?? 'diverge';
   const [aspect, setAspect] = usePersisted<VideoAspect>('design.videoAspect', '16:9', isAspect);
   const [videoPrompt, setVideoPrompt] = useState('');
+  const [slidesPrompt, setSlidesPrompt] = useState('');
+  const [brandPrompt, setBrandPrompt] = useState('');
+  const [slidesAspect, setSlidesAspect] = useState<SlideSpec['aspectRatio']>('16:9');
+  const slidesMode = gen.slidesMode ?? 'diverge';
   const [mode, setMode] = useState<GenMode>('diverge');
   const [agents, setAgents] = usePersisted<AgentId[]>('design.agents', ['claude', 'codex', 'antigravity'], isAgents);
   const [channel, setChannel] = usePersisted<DesignChannel>('design.channel', 'subscription', isChannel);
@@ -237,8 +243,12 @@ export function GenerateBar({ project, card, target }: Props): React.JSX.Element
   const selectedCard = project.cards.find((c) => c.id === selectedId);
   const image = selectedCard?.kind === 'image' ? selectedCard : undefined;
   const video = selectedCard?.kind === 'video' ? selectedCard : undefined;
+  const slides = selectedCard?.kind === 'slides' ? selectedCard : undefined;
+  const slideIndex = slides?.spec.slides.findIndex((page) => slideTarget?.cardId === slides.id && page.id === slideTarget.slideId) ?? -1;
+  const activeSlideIndex = Math.max(0, slideIndex);
+  const slide = slides?.spec.slides[activeSlideIndex];
   const refIds = selectedCard?.kind === 'reference' ? [selectedCard.asset.id] : undefined;
-  const single = media === 'ui' ? mode === 'expand' : media === 'image' ? gen.imageMode !== 'diverge' : videoMode === 'redo';
+  const single = media === 'ui' ? mode === 'expand' : media === 'image' ? gen.imageMode !== 'diverge' : media === 'video' && videoMode === 'redo';
   // 视频的分镜与重做只走订阅通道
   const routeChannel: DesignChannel = media === 'video' ? 'subscription' : channel;
   const selectedAgents = single ? agents.slice(0, 1) : agents;
@@ -251,12 +261,30 @@ export function GenerateBar({ project, card, target }: Props): React.JSX.Element
   );
   const needSketch = media === 'image' && gen.imageMode === 'diverge' && routes.some((r) => directions[r.agent] === 'sketch-to-image');
   const sketchSvg = useSketchSvg(project, image, needSketch);
+  const buildP4 = (): { op: DesignOperation } | { reason: string } => {
+    if (!routes.length) return { reason: '至少选择一个 Agent' };
+    if (media === 'brand') {
+      if (!brandPrompt.trim()) return { reason: '先写下品牌需求' };
+      return { op: { kind: 'brand-diverge', prompt: brandPrompt.trim(), routes } };
+    }
+    if (slidesMode === 'diverge') {
+      if (!slidesPrompt.trim()) return { reason: '先写下幻灯片需求' };
+      return { op: { kind: 'slides-diverge', prompt: slidesPrompt.trim(), aspectRatio: slidesAspect, routes } };
+    }
+    if (!slides || !slide) return { reason: '先选中一张幻灯片卡片' };
+    const path = `/slides/${activeSlideIndex}`;
+    const annotationIds = slides.annotations.filter((note) =>
+      !note.resolved && (!note.path || note.path === path || note.path.startsWith(`${path}/`))).map((note) => note.id);
+    return { op: { kind: 'slides-refine', parentCardId: slides.id, slideId: slide.id, variants, annotationIds, routes } };
+  };
   const built =
     media === 'ui'
       ? buildOp(mode, routes, project, card, target, variants, expandPage)
       : media === 'video'
         ? buildVideoOp({ mode: videoMode, routes, prompt: videoMode === 'diverge' ? videoPrompt : desc, aspect, video, videoTarget: videoTarget ?? null })
-        : buildImageOp({
+        : media === 'slides' || media === 'brand'
+          ? buildP4()
+          : buildImageOp({
           mode: gen.imageMode,
           routes,
           directions,
@@ -275,7 +303,7 @@ export function GenerateBar({ project, card, target }: Props): React.JSX.Element
     let alive = true;
     const t = setTimeout(() => {
       void designApi()
-        .estimate(project.id, JSON.parse(opKey) as DesignOp)
+        .estimate(project.id, JSON.parse(opKey) as DesignOperation)
         .then((r) => alive && setEstimates(r.ok ? { key: opKey, list: r.value } : { key: opKey, error: r.error.message }))
         .catch(() => undefined);
     }, 300);
@@ -283,11 +311,11 @@ export function GenerateBar({ project, card, target }: Props): React.JSX.Element
       alive = false;
       clearTimeout(t);
     };
-  }, [opKey, project.id]);
+  }, [opKey, project.id, project.rev]);
   const est = estimates?.key === opKey ? estimates : null;
   const flow = useGenerateWithPrice();
 
-  const running = Object.values(tasks).filter((t) => t.status === 'running');
+  const running = Object.values(tasks).filter((t) => t.status === 'running' && (!t.projectId || t.projectId === project.id) && t.kind !== 'cross-review');
   const toggle = (a: AgentId): void => {
     if (single) return setAgents([a, ...agents.filter((x) => x !== a)]);
     setAgents(agents.includes(a) ? agents.filter((x) => x !== a) : AGENTS.filter((x) => x === a || agents.includes(x)));
@@ -305,6 +333,8 @@ export function GenerateBar({ project, card, target }: Props): React.JSX.Element
             { value: 'ui', label: '界面', title: '页面与组件设计' },
             { value: 'image', label: '图片', title: '分层构图：AI 图层、代码图形、文字、素材' },
             { value: 'video', label: '视频', title: '分镜 / 时间轴：代码镜头本地渲染，AI 镜头走 Gemini API 按量付费' },
+            { value: 'slides', label: '幻灯片' },
+            { value: 'brand', label: '品牌' },
           ]}
         />
         {media === 'video' ? (
@@ -328,7 +358,7 @@ export function GenerateBar({ project, card, target }: Props): React.JSX.Element
               { value: 'expand', label: '补页', title: '按简报补全其他页面' },
             ]}
           />
-        ) : (
+        ) : media === 'image' ? (
           <Segmented<ImageGenMode>
             size="sm"
             value={gen.imageMode}
@@ -339,7 +369,10 @@ export function GenerateBar({ project, card, target }: Props): React.JSX.Element
               { value: 'inpaint', label: '局部重绘', title: '只重绘选中图层里框选的区域' },
             ]}
           />
-        )}
+        ) : media === 'slides' ? (
+          <Segmented<'diverge' | 'refine'> size="sm" value={slidesMode} onChange={(value) => setGen({ slidesMode: value })}
+            options={[{ value: 'diverge', label: '发散' }, { value: 'refine', label: '单页收敛' }]} />
+        ) : null}
         <div className="dz-gen-agents" role="group" aria-label="选择 Agent">
           {AGENTS.map((a) => {
             const on = selectedAgents.includes(a);
@@ -387,7 +420,12 @@ export function GenerateBar({ project, card, target }: Props): React.JSX.Element
             ))}
           </select>
         )}
-        {media === 'ui' && mode === 'refine' && (
+        {media === 'slides' && slidesMode === 'diverge' && (
+          <select className="dz-image-size" aria-label="幻灯片画面比例" value={slidesAspect} onChange={(e) => setSlidesAspect(e.target.value as SlideSpec['aspectRatio'])}>
+            <option value="16:9">16:9</option><option value="4:3">4:3</option>
+          </select>
+        )}
+        {((media === 'ui' && mode === 'refine') || (media === 'slides' && slidesMode === 'refine')) && (
           <label className="dz-variants">
             变体
             <select value={variants} aria-label="变体数" onChange={(e) => setVariants(Number(e.target.value))}>
@@ -464,6 +502,14 @@ export function GenerateBar({ project, card, target }: Props): React.JSX.Element
           onChange={(e) => (gen.imageMode === 'diverge' ? setPrompt(e.target.value) : setDesc(e.target.value))}
         />
       )}
+      {media === 'slides' && slidesMode === 'diverge' && (
+        <textarea className="dz-gen-prompt" rows={1} aria-label="幻灯片需求" placeholder="描述演示主题、受众和页面内容"
+          value={slidesPrompt} onChange={(e) => setSlidesPrompt(e.target.value)} />
+      )}
+      {media === 'brand' && (
+        <textarea className="dz-gen-prompt" rows={1} aria-label="品牌需求" placeholder="描述品牌定位、目标用户和希望呈现的风格"
+          value={brandPrompt} onChange={(e) => setBrandPrompt(e.target.value)} />
+      )}
       <div className="dz-gen-row dz-gen-foot">
         <div className="dz-gen-info">
           {'reason' in built ? (
@@ -481,6 +527,9 @@ export function GenerateBar({ project, card, target }: Props): React.JSX.Element
                 <span className="dz-gen-target small">
                   重做：{video.timeline.shots.find((s) => s.id === (built.op as { shotId: string }).shotId)?.name}
                 </span>
+              )}
+              {built.op.kind === 'slides-refine' && slide && (
+                <span className="dz-gen-target small">修改第 {activeSlideIndex + 1} 页 · {slide.title} · {built.op.annotationIds.length} 条批注</span>
               )}
               {built.op.kind === 'refine' && card && (
                 <span className="dz-gen-target small" title={built.op.path}>

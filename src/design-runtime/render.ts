@@ -43,7 +43,7 @@ export function resolvePage(spec: DesignSpec, pageId?: string): { page?: Page; i
   return { page: pages[index], index };
 }
 
-export function renderSpec(root: HTMLElement, spec: DesignSpec, opts: RenderOptions = {}): RenderResult {
+export function setupDesignRoot(root: HTMLElement, spec: Pick<DesignSpec, 'tokens' | 'components'>): void {
   ensureBaseStyle(root.ownerDocument);
   root.replaceChildren();
   root.className = 'ds-root';
@@ -56,6 +56,13 @@ export function renderSpec(root: HTMLElement, spec: DesignSpec, opts: RenderOpti
   root.dataset.table = pick(c.table, ['striped', 'lined', 'minimal'] as const, 'lined');
   root.dataset.input = pick(c.input, ['outlined', 'filled', 'underline'] as const, 'outlined');
   root.dataset.density = pick(spec?.tokens?.density, ['compact', 'regular', 'comfortable'] as const, 'regular');
+  root.removeAttribute('data-pickable');
+  root.removeAttribute('data-render-mode');
+}
+
+export function renderSpec(root: HTMLElement, spec: DesignSpec, opts: RenderOptions = {}): RenderResult {
+  setupDesignRoot(root, spec);
+  const c = spec?.components ?? ({} as DesignSpec['components']);
   if (opts.pickable) root.setAttribute('data-pickable', '');
   else root.removeAttribute('data-pickable');
 

@@ -8,7 +8,7 @@ import * as data from './mock';
 import { customScopeId, sanitizeHtml, scopeCss } from './sanitize';
 
 export interface RenderCtx {
-  spec: DesignSpec;
+  spec: Pick<DesignSpec, 'components' | 'tokens' | 'custom'>;
   mock?: MockData;
   highlights: Set<string>;
 }

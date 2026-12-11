@@ -1,5 +1,5 @@
 /**
- * Design 功能（P1）前后端共享契约。改动本文件需经统筹确认。
+ * Design 功能前后端共享契约。改动本文件需经统筹确认。
  * - 规格（DesignSpec）：Agent 只产出它，渲染由 src/design-runtime 确定性完成
  * - 补丁：RFC 6902 子集（add / remove / replace），路径为 JSON Pointer
  * - 纯函数实现在同目录（spec.ts / patch.ts / mix.ts / adjust.ts），由后端负责
@@ -7,7 +7,7 @@
 import type { AgentId } from '../types';
 
 export const DESIGN_SPEC_VERSION = 1 as const;
-export const DESIGN_PROJECT_SCHEMA_VERSION = 3 as const;
+export const DESIGN_PROJECT_SCHEMA_VERSION = 4 as const;
 
 // ───────────────────────── 设计规格 ─────────────────────────
 
@@ -174,9 +174,33 @@ export interface Annotation {
   text: string;
   createdAt: number;
   resolved?: boolean;
+  sourceReviewId?: string;
 }
 
-export type CardKind = 'candidate' | 'reference' | 'component' | 'group' | 'image' | 'video';
+export interface DesignReviewScores {
+  /** 各维度为 0–100 整数，总分为四项平均值取整。 */
+  briefFit: number;
+  visualHierarchy: number;
+  coherence: number;
+  originality: number;
+  total: number;
+}
+
+export interface DesignReview {
+  id: string;
+  route: DesignRoute;
+  scores: DesignReviewScores;
+  suggestion: string; // 一至两句，可采纳为一条批注
+  sourceHash: string; // 主进程绑定规格及评审简报，变更后评分失效
+  createdAt: number;
+}
+
+export interface ReviewableCard {
+  /** 主进程写入，旧卡片缺省为空；同一评审 Agent 对同一规格仅保留最近一份。 */
+  reviews?: DesignReview[];
+}
+
+export type CardKind = 'candidate' | 'reference' | 'component' | 'group' | 'image' | 'video' | 'slides' | 'brand';
 
 export interface CardBase {
   id: string;
@@ -189,7 +213,7 @@ export interface CardBase {
   createdAt: number;
 }
 
-export interface CandidateCard extends CardBase {
+export interface CandidateCard extends CardBase, ReviewableCard {
   kind: 'candidate';
   spec: DesignSpec;
   route?: DesignRoute; // 由谁生成；纯本地调整 / 混搭派生的卡片没有
@@ -248,12 +272,13 @@ export interface ImageComposition {
   layers: ImageLayer[]; // 从底到顶
 }
 
-export interface ImageCard extends CardBase {
+export interface ImageCard extends CardBase, ReviewableCard {
   kind: 'image';
   name: string;
   composition: ImageComposition;
   route?: DesignRoute;
   origin: 'diverge' | 'redo-layer' | 'inpaint' | 'local';
+  annotations?: Annotation[];
 }
 
 export interface VideoFormat {
@@ -311,7 +336,7 @@ export interface VideoTimeline extends VideoFormat {
   shots: VideoShot[]; // 数组顺序即时间轴顺序，startFrame 和总时长由时长与转场推导
 }
 
-export interface VideoCard extends CardBase {
+export interface VideoCard extends CardBase, ReviewableCard {
   kind: 'video';
   name: string;
   timeline: VideoTimeline;
@@ -319,9 +344,79 @@ export interface VideoCard extends CardBase {
   origin: 'diverge' | 'local';
   /** 完整合成后的视频，供整片预览及导出。 */
   composition?: VideoArtifact;
+  annotations?: Annotation[];
 }
 
-export type DesignCard = CandidateCard | ReferenceCard | ComponentCard | GroupCard | ImageCard | VideoCard;
+export type SlideLayout = 'title' | 'bullets' | 'image-text' | 'chart' | 'comparison' | 'closing';
+
+export interface SlidePage {
+  id: string; // 文稿内稳定 ID；单页收敛保留该 ID
+  title: string;
+  layout: SlideLayout;
+  /** 复用 UI 骨架区块；图表和表格通过 dataKey 引用文稿内的 data。 */
+  blocks: Block[];
+  imageAssetId?: string; // 仅 image-text，引用项目内图片
+}
+
+export interface SlideSpec {
+  specVersion: typeof DESIGN_SPEC_VERSION;
+  name: string;
+  aspectRatio: '16:9' | '4:3'; // 1280×720 / 960×720
+  tokens: DesignTokens;
+  components: ComponentStyles;
+  slides: SlidePage[];
+  data?: MockData;
+}
+
+/** iframe 预览用 slideId 选择单页，独立 HTML 和 PDF 模式按规格顺序渲染全部页。 */
+export type SlidesRenderInput = {
+  spec: SlideSpec;
+  assets: Record<string, string>; // 项目图片解析成 data:image URL
+} & ({ mode: 'preview'; slideId: string } | { mode: 'document' | 'print' });
+
+export interface SlidesCard extends CardBase, ReviewableCard {
+  kind: 'slides';
+  spec: SlideSpec;
+  route?: DesignRoute;
+  origin: 'diverge' | 'refine' | 'local';
+  annotations: Annotation[];
+}
+
+export type BrandLogo =
+  | { kind: 'asset'; assetId: string } // 项目内 image/svg+xml
+  | { kind: 'svg'; svg: string }; // 复用图片媒介 SVG 净化
+
+export interface BrandExample {
+  id: string;
+  kind: 'business-card' | 'social-avatar' | 'app-icon';
+  composition: ImageComposition;
+}
+
+export interface BrandSpec {
+  specVersion: typeof DESIGN_SPEC_VERSION;
+  name: string;
+  logo: BrandLogo;
+  palette: ColorTokens;
+  fonts: Pick<DesignTokens['font'], 'family' | 'mono' | 'weightRegular' | 'weightBold'>;
+  examples: BrandExample[]; // 2–3 个应用示例，每种最多一个
+}
+
+export interface BrandCard extends CardBase, ReviewableCard {
+  kind: 'brand';
+  spec: BrandSpec;
+  route?: DesignRoute;
+  origin: 'diverge' | 'local';
+  annotations: Annotation[];
+}
+
+export type ReviewableDesignCard = CandidateCard | ImageCard | VideoCard | SlidesCard | BrandCard;
+export type DesignCard = ReviewableDesignCard | ReferenceCard | ComponentCard | GroupCard;
+
+/** 纯函数契约，返回相对于目标卡片 spec 的补丁。 */
+export type ApplyBrandPatch = (brand: BrandCard, target: CandidateCard | SlidesCard) => Patch;
+
+/** 将有效建议追加为卡片级批注（path 为根指针 ''，记录 sourceReviewId）。返回相对于卡片的补丁。 */
+export type AdoptReviewSuggestionPatch = (card: ReviewableDesignCard, reviewId: string, annotation: Pick<Annotation, 'id' | 'createdAt'>) => Patch;
 
 /** 派生关系：from 是父卡片 */
 export interface DesignEdge {
@@ -338,7 +433,7 @@ export interface AssetRef {
 }
 
 export interface DesignProject {
-  schemaVersion: 1 | 2 | typeof DESIGN_PROJECT_SCHEMA_VERSION; // 主进程读取旧项目后统一返回当前版本
+  schemaVersion: 1 | 2 | 3 | typeof DESIGN_PROJECT_SCHEMA_VERSION; // 主进程读取旧项目后统一返回当前版本
   id: string;
   name: string;
   rev: number; // 每次保存 +1，用于乐观锁
@@ -349,7 +444,7 @@ export interface DesignProject {
   cards: DesignCard[];
   edges: DesignEdge[];
   assets: AssetRef[];
-  settings: { crossReview: boolean }; // 交叉审美，默认 false，P1 不实现
+  settings: { crossReview: boolean }; // 打开后发散结束可提议互评，默认 false
 }
 
 export interface DesignProjectSummary {
@@ -415,6 +510,113 @@ export type VideoDesignOp =
 
 export type DesignOp = UiDesignOp | ImageDesignOp | VideoDesignOp;
 
+export type SlidesDesignOp =
+  | { kind: 'slides-diverge'; prompt: string; aspectRatio: SlideSpec['aspectRatio']; routes: DesignRoute[] }
+  | { kind: 'slides-refine'; parentCardId: string; slideId: string; annotationIds: string[]; variants: number; routes: DesignRoute[] };
+
+export type P4DesignOp =
+  | SlidesDesignOp
+  | { kind: 'brand-diverge'; prompt: string; routes: DesignRoute[] }
+  | { kind: 'cross-review'; cardIds: string[]; routes: DesignRoute[] };
+
+export type DesignOperation = DesignOp | P4DesignOp;
+
+// ───────────────────────── 流程预设 ─────────────────────────
+
+export type WorkflowInputValue =
+  | string | number | string[] | DesignRoute | DesignRoute[] | ImageDirection[]
+  | Pick<ImageRect, 'width' | 'height'> | ImageRect | VideoFormat;
+
+export interface WorkflowInputRef {
+  ref: 'input';
+  key: string; // 引用预设声明的 inputs，启动时按目标操作字段验证值
+}
+
+export type WorkflowCardRef = { ref: 'step'; stepId: string } & (
+  | { output: 'first-card' | 'highest-scored-card' }
+  | { output: 'card-at'; index: number } // 前序步骤产物的零基顺序
+);
+
+export interface WorkflowCardsRef {
+  ref: 'step';
+  stepId: string;
+  output: 'cards';
+}
+
+/** 支持用参数绑定操作的顶层字段；卡片字段还可以绑定前序步骤的产物。 */
+type WorkflowOperationTemplate<Op extends DesignOperation = DesignOperation> = Op extends DesignOperation ? {
+  [K in keyof Op]: K extends 'kind' ? Op[K]
+    : Op[K] | WorkflowInputRef | (K extends 'cardId' | 'parentCardId' ? WorkflowCardRef
+      : K extends 'cardIds' ? WorkflowCardsRef | (WorkflowCardRef | WorkflowInputRef)[] : never);
+} : never;
+
+export interface WorkflowStep {
+  id: string;
+  label: string;
+  operation: WorkflowOperationTemplate;
+  pauseBefore?: boolean;
+}
+
+export const BUILTIN_WORKFLOW_IDS = ['quick-ui', 'quick-image', 'quick-video'] as const;
+
+interface WorkflowDefinition {
+  name: string;
+  inputs: { key: string; label: string }[];
+  steps: WorkflowStep[];
+}
+
+export type WorkflowPreset = WorkflowDefinition & (
+  | { kind: 'builtin'; id: typeof BUILTIN_WORKFLOW_IDS[number] }
+  | { kind: 'custom'; id: string; rev: number }
+);
+
+/** 自定义预设跨项目共享；创建无 id，编辑必须带预设自身的 baseRev。 */
+export type SaveWorkflowPreset = {
+  target: { kind: 'new' } | { kind: 'existing'; id: string; baseRev: number };
+  source: { kind: 'definition'; definition: WorkflowDefinition } | {
+    kind: 'history';
+    name: string;
+    entries: { operation: DesignOperation; cardIds: string[] }[]; // 已完成的操作及其产物，按原执行顺序
+  };
+};
+
+export interface WorkflowRequest {
+  projectId: string;
+  presetId: string;
+  presetRev?: number; // 自定义预设必填，改版后重新预估
+  inputs: Record<string, WorkflowInputValue>;
+}
+
+export interface WorkflowEstimate {
+  projectRev: number;
+  steps: { stepId: string; estimates: Omit<DesignEstimate, 'confirmation'>[]; approximate: boolean }[];
+  inputTokens: number;
+  outputTokens: number;
+  /** 有未能报价的 API 路线时省略。未来步骤的金额可以是区间。 */
+  costUsd?: { min: number; max: number };
+}
+
+interface WorkflowRunBase {
+  runId: string;
+  projectId: string;
+  presetId: string;
+  stepId?: string;
+  completedStepIds: string[];
+  totalSteps: number;
+}
+
+export type WorkflowRun = WorkflowRunBase & (
+  | { status: 'running'; taskId?: string }
+  | { status: 'paused'; reason: 'checkpoint' | 'user' }
+  | { status: 'awaiting-payment'; stepId: string; estimates: DesignEstimate[] }
+  | { status: 'completed' | 'cancelled' }
+  | { status: 'failed'; error: DesignError }
+);
+
+export type WorkflowRunCommand =
+  | { kind: 'pause' | 'resume' | 'cancel' }
+  | { kind: 'confirm-payment'; stepId: string; token: string };
+
 export type VideoProgressPhase = 'storyboard' | 'poster' | 'render' | 'provider' | 'compose';
 
 export type VideoProgress =
@@ -433,6 +635,10 @@ export type VideoProgress =
 
 export type DesignProgress =
   | VideoProgress
+  | { taskId: string; projectId: string; type: 'review'; cardId: string; reviews: DesignReview[]; reviewId?: string; rev: number }
+  | { taskId: string; projectId: string; type: 'slides-card'; card: SlidesCard; edge?: DesignEdge; rev: number }
+  | { taskId: string; projectId: string; type: 'brand-card'; card: BrandCard; assets: AssetRef[]; rev: number }
+  | { taskId: string; projectId: string; type: 'workflow-progress'; run: WorkflowRun } // taskId = run.runId
   | { taskId: string; projectId: string; type: 'started'; route: DesignRoute }
   | { taskId: string; projectId: string; type: 'brief'; brief: DesignBrief; rev: number }
   | { taskId: string; projectId: string; type: 'card'; card: CandidateCard; edge?: DesignEdge; rev: number }
@@ -441,7 +647,10 @@ export type DesignProgress =
   | { taskId: string; projectId: string; type: 'done' };
 
 export type UiExportFormat = 'html' | 'react';
+export type SlidesExportFormat = 'html' | 'pdf';
+export type BrandExportFormat = 'png' | 'svg' | 'tokens-json';
 export type ExportFormat = UiExportFormat | 'png' | 'svg' | 'mp4' | 'webm';
+export type DesignExportFormat = ExportFormat | SlidesExportFormat | BrandExportFormat;
 
 export interface DesignApi {
   list(): Promise<DesignResult<DesignProjectSummary[]>>;
@@ -450,9 +659,9 @@ export interface DesignApi {
   /** 对项目文档整体应用补丁（卡片移动、本地调整、批注等）；baseRev 不符时返回 CONFLICT */
   save(id: string, baseRev: number, patch: Patch): Promise<DesignResult<{ rev: number }>>;
   remove(id: string): Promise<DesignResult<true>>;
-  estimate(id: string, op: DesignOp): Promise<DesignResult<DesignEstimate[]>>;
+  estimate(id: string, op: DesignOperation): Promise<DesignResult<DesignEstimate[]>>;
   /** 结果通过 onProgress 推送；后端已把卡片写入项目并 bump rev */
-  generate(id: string, op: DesignOp, baseRev: number, confirmedToken?: string): Promise<DesignResult<{ taskId: string }>>;
+  generate(id: string, op: DesignOperation, baseRev: number, confirmedToken?: string): Promise<DesignResult<{ taskId: string }>>;
   cancel(taskId: string): Promise<DesignResult<true>>;
   onProgress(cb: (p: DesignProgress) => void): () => void;
   /** filePath 来自拖入的本地文件（renderer 用 webUtils.getPathForFile 取得） */
@@ -464,5 +673,12 @@ export interface DesignApi {
   listImageApiConfigs(): Promise<DesignResult<ImageApiConfig[]>>;
   setImageApiConfig(input: ImageApiConfigInput): Promise<DesignResult<ImageApiConfig>>;
   /** 主进程弹窗选目录后导出，MP4 导出使用已完成且未失效的整片产物。 */
-  exportCard(id: string, cardId: string, format: ExportFormat): Promise<DesignResult<{ dir: string; files: string[] } | null>>;
+  exportCard(id: string, cardId: string, format: DesignExportFormat): Promise<DesignResult<{ dir: string; files: string[] } | null>>;
+  listWorkflowPresets(): Promise<DesignResult<WorkflowPreset[]>>;
+  saveWorkflowPreset(input: SaveWorkflowPreset): Promise<DesignResult<WorkflowPreset>>;
+  removeWorkflowPreset(id: string, baseRev: number): Promise<DesignResult<true>>;
+  estimateWorkflow(request: WorkflowRequest): Promise<DesignResult<WorkflowEstimate>>;
+  startWorkflow(request: WorkflowRequest, baseRev: number): Promise<DesignResult<WorkflowRun>>;
+  getWorkflowRun(projectId: string): Promise<DesignResult<WorkflowRun | null>>;
+  controlWorkflow(runId: string, command: WorkflowRunCommand): Promise<DesignResult<WorkflowRun>>;
 }

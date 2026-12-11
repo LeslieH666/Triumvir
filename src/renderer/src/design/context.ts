@@ -19,7 +19,7 @@ export interface ImageTarget {
   region?: ImageRect | null;
 }
 
-export type GenMedia = 'ui' | 'image' | 'video';
+export type GenMedia = 'ui' | 'image' | 'video' | 'slides' | 'brand';
 export type ImageGenMode = 'diverge' | 'redo' | 'inpaint';
 export type VideoGenMode = 'diverge' | 'redo';
 
@@ -35,6 +35,7 @@ export interface GenState {
   imageMode: ImageGenMode;
   /** 省略为 diverge */
   videoMode?: VideoGenMode;
+  slidesMode?: 'diverge' | 'refine';
 }
 
 export interface DesignCtxValue {
@@ -50,6 +51,8 @@ export interface DesignCtxValue {
   setImageTool(t: ImageTool): void;
   gen: GenState;
   setGen(g: Partial<GenState>): void;
+  slideTarget?: { cardId: string; slideId: string } | null;
+  setSlideTarget?(target: { cardId: string; slideId: string } | null): void;
   videoTarget?: VideoTarget | null;
   setVideoTarget?(t: VideoTarget | null): void;
   /** 打开设置页的「图片 API」（填写 Gemini Key）；嵌在 App 里时才有 */

@@ -7,13 +7,14 @@ import { estimateTokens } from '@shared/context';
 import { applyPatch, readPointer, rebasePatch } from '@shared/design/patch';
 import { validateSpec } from '@shared/design/spec';
 import type {
-  CandidateCard, DesignBrief, DesignEdge, DesignEstimate, DesignOp, UiDesignOp, DesignProgress, DesignProject,
+  CandidateCard, DesignBrief, DesignEdge, DesignEstimate, DesignOperation, UiDesignOp, DesignProgress, DesignProject,
   DesignRoute, DesignSpec, MockData,
 } from '@shared/design/types';
 import type { AgentId, AvailabilityMap } from '@shared/types';
 import { antigravityTextModel } from '../agents/antigravity';
 import type { AgentAdapter } from '../agents/types';
-import { DesignFailure, designError } from './errors';
+import { DesignFailure, designAgentFailure, designError } from './errors';
+import { isP4Operation, persistP4, prepareP4 } from './p4-generate';
 import { jsonResponse, systemPrompt } from './prompts';
 import { briefResponseSchema, opSchema, patchSchema } from './schema';
 import { ImageGenerator, isImageOperation } from './image-generate';
@@ -43,7 +44,7 @@ function parseSpec(value: unknown): DesignSpec {
   return result.value;
 }
 
-function assertRoute(route: DesignRoute): void {
+export function assertRoute(route: DesignRoute): void {
   if (route.channel === 'api') throw new DesignFailure('NOT_IMPLEMENTED', API_UNAVAILABLE);
   if (MODEL[route.agent].provider !== route.provider) {
     throw new DesignFailure('INVALID_ROUTE', '所选 Agent 与服务商不匹配');
@@ -111,17 +112,21 @@ export class DesignGenerator {
     private readonly videos = new VideoGenerator(store),
   ) {}
 
-  async estimate(id: string, operation: DesignOp): Promise<DesignEstimate[]> {
-    const project = await this.store.open(id);
-    if (isImageOperation(operation)) return this.images.estimate(project, operation);
+  async estimate(id: string, operation: DesignOperation): Promise<DesignEstimate[]> {
+    return this.estimateProject(await this.store.open(id), operation);
+  }
+
+  async estimateProject(project: DesignProject, operation: DesignOperation, issueConfirmation = true): Promise<DesignEstimate[]> {
+    if (isP4Operation(operation)) return prepareP4(project, operation, this.p4Model).map(estimateText);
+    if (isImageOperation(operation)) return this.images.estimate(project, operation, issueConfirmation);
     if (isVideoOperation(operation)) return this.videos.estimate(project, operation,
-      (job) => estimateText(this.videoTextModel(job, operation.kind === 'video-diverge')));
+      (job) => estimateText(this.videoTextModel(job, operation.kind === 'video-diverge')), issueConfirmation);
     const op = this.parseOp(operation as UiDesignOp);
     const { jobs } = await this.prepare(project, op);
     return jobs.map(estimateText);
   }
 
-  async generate(id: string, operation: DesignOp, baseRev: number, send: Send, confirmedToken?: string): Promise<{ taskId: string }> {
+  async generate(id: string, operation: DesignOperation, baseRev: number, send: Send, confirmedToken?: string): Promise<{ taskId: string }> {
     const project = await this.store.open(id);
     this.assertRunning();
     if (isImageOperation(operation)) {
@@ -148,6 +153,16 @@ export class DesignGenerator {
       return { taskId };
     }
     assertRev(project, baseRev);
+    if (isP4Operation(operation)) {
+      const jobs = prepareP4(project, operation, this.p4Model);
+      if (jobs.every((job) => job.route.channel === 'api')) throw new DesignFailure('NOT_IMPLEMENTED', API_UNAVAILABLE);
+      const taskId = randomUUID();
+      const controller = new AbortController();
+      this.tasks.set(taskId, controller);
+      setImmediate(() => void this.runTextJobs(taskId, project, jobs, controller.signal, send,
+        (product, route, signal, emit) => persistP4(this.store, project, product, route, signal, emit, taskId)));
+      return { taskId };
+    }
     const op = this.parseOp(operation as UiDesignOp);
     const { jobs, parent } = await this.prepare(project, op);
     this.assertRunning();
@@ -255,6 +270,9 @@ export class DesignGenerator {
     })] };
   }
 
+  private readonly p4Model = (route: DesignRoute, strong: boolean): DesignRoute =>
+    modelRoute(route, strong ? 'diverge' : 'refine');
+
   private videoTextModel<T>(job: TextJob<T>, strong: boolean): TextJob<T> {
     return { ...job, route: modelRoute(job.route, strong ? 'diverge' : 'refine') };
   }
@@ -299,8 +317,8 @@ export class DesignGenerator {
     }
   }
 
-  private async run(taskId: string, project: DesignProject, op: UiDesignOp, jobs: Job[], parent: CandidateCard | undefined,
-    signal: AbortSignal, send: Send): Promise<void> {
+  private async runTextJobs<T>(taskId: string, project: DesignProject, jobs: TextJob<T>[],
+    signal: AbortSignal, send: Send, persist: (product: T, route: DesignRoute, signal: AbortSignal, emit: Send) => Promise<void>): Promise<void> {
     const emit: Send = (event) => { try { send(event); } catch { /* 窗口可能已关闭 */ } };
     const base = { taskId, projectId: project.id };
     try {
@@ -311,7 +329,7 @@ export class DesignGenerator {
         try {
           routeSignal.throwIfAborted();
           assertRoute(job.route);
-          let product: Product;
+          let product: T;
           try {
             product = await this.ask(job, routeSignal, (next) => {
               if (!route || next.model !== route.model) emit({ ...base, type: 'started', route: next });
@@ -320,39 +338,9 @@ export class DesignGenerator {
           } catch (error) {
             if (error instanceof DesignFailure) throw error;
             // provider 的原始错误可能包含本机路径和设置，不直接传给 renderer。
-            throw new DesignFailure('AGENT_FAILED', `${{ claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity' }[job.route.agent]} 订阅通道调用失败，请检查登录状态、所选模型和订阅额度`, true);
+            throw designAgentFailure(error, `${{ claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity' }[job.route.agent]} 订阅通道调用失败，请检查登录状态、所选模型和订阅额度`);
           }
-          if ('brief' in product) {
-            const briefProduct = product;
-            const next = await this.store.update(project.id, (current) => {
-              routeSignal.throwIfAborted();
-              assertInputsCurrent(current, project);
-              return { ...current, ...briefProduct };
-            });
-            emit({ ...base, type: 'brief', brief: product.brief, rev: next.rev });
-            return;
-          }
-          for (const spec of product.specs) {
-            const id = randomUUID();
-            const edge: DesignEdge | undefined = parent ? { id: randomUUID(), from: parent.id, to: id } : undefined;
-            const next = await this.store.update(project.id, (current) => {
-              routeSignal.throwIfAborted();
-              assertInputsCurrent(current, project, parent);
-              const liveParent = parent && candidate(current, parent.id);
-              const right = (card: DesignProject['cards'][number]): number => card.x + (card.w ?? CARD_WIDTH) + CARD_GAP;
-              const siblings = liveParent && new Set(current.edges.filter((e) => e.from === liveParent.id).map((e) => e.to));
-              const x = liveParent
-                ? Math.max(liveParent.x, ...current.cards.filter((card) => siblings?.has(card.id)).map(right))
-                : Math.max(0, ...current.cards.map(right));
-              const card: CandidateCard = {
-                id, kind: 'candidate', x, y: liveParent ? liveParent.y + (liveParent.h ?? CARD_HEIGHT) + CARD_GAP : 0,
-                createdAt: Date.now(), spec, route, origin: op.kind === 'brief' ? 'diverge' : op.kind, annotations: [],
-              };
-              return { ...current, cards: [...current.cards, card], edges: edge ? [...current.edges, edge] : current.edges };
-            });
-            const card = candidate(next, id);
-            emit({ ...base, type: 'card', card, edge, rev: next.rev });
-          }
+          await persist(product, route ?? job.route, routeSignal, emit);
         } catch (error) {
           const failure = signal.aborted ? new DesignFailure('CANCELLED', '已取消生成', true)
             : timeout.aborted ? new DesignFailure('TIMEOUT', '生成超时，请重试', true) : error;
@@ -363,5 +351,43 @@ export class DesignGenerator {
       this.tasks.delete(taskId);
       emit({ ...base, type: 'done' });
     }
+  }
+
+  private run(taskId: string, project: DesignProject, op: UiDesignOp, jobs: Job[], parent: CandidateCard | undefined,
+    signal: AbortSignal, send: Send): Promise<void> {
+    const base = { taskId, projectId: project.id };
+    return this.runTextJobs(taskId, project, jobs, signal, send, async (product, route, routeSignal, emit) => {
+      if ('brief' in product) {
+        const briefProduct = product;
+        const next = await this.store.update(project.id, (current) => {
+          routeSignal.throwIfAborted();
+          assertInputsCurrent(current, project);
+          return { ...current, ...briefProduct };
+        });
+        emit({ ...base, type: 'brief', brief: product.brief, rev: next.rev });
+        return;
+      }
+      for (const spec of product.specs) {
+        const id = randomUUID();
+        const edge: DesignEdge | undefined = parent ? { id: randomUUID(), from: parent.id, to: id } : undefined;
+        const next = await this.store.update(project.id, (current) => {
+          routeSignal.throwIfAborted();
+          assertInputsCurrent(current, project, parent);
+          const liveParent = parent && candidate(current, parent.id);
+          const right = (card: DesignProject['cards'][number]): number => card.x + (card.w ?? CARD_WIDTH) + CARD_GAP;
+          const siblings = liveParent && new Set(current.edges.filter((e) => e.from === liveParent.id).map((e) => e.to));
+          const x = liveParent
+            ? Math.max(liveParent.x, ...current.cards.filter((card) => siblings?.has(card.id)).map(right))
+            : Math.max(0, ...current.cards.map(right));
+          const card: CandidateCard = {
+            id, kind: 'candidate', x, y: liveParent ? liveParent.y + (liveParent.h ?? CARD_HEIGHT) + CARD_GAP : 0,
+            createdAt: Date.now(), spec, route, origin: op.kind === 'brief' ? 'diverge' : op.kind, annotations: [],
+          };
+          return { ...current, cards: [...current.cards, card], edges: edge ? [...current.edges, edge] : current.edges };
+        });
+        const card = candidate(next, id);
+        emit({ ...base, type: 'card', card, edge, rev: next.rev });
+      }
+    });
   }
 }

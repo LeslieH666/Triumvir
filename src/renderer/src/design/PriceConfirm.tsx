@@ -7,7 +7,7 @@
 import { useCallback, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { AGENT_LABELS } from '@shared/types';
-import type { DesignEstimate, DesignOp, DesignRoute } from '@shared/design/types';
+import type { DesignEstimate, DesignOperation, DesignRoute } from '@shared/design/types';
 import { Button, Dialog, Pill } from '../ui';
 import { designApi } from './api';
 import { CHANNEL_LABELS } from './context';
@@ -16,7 +16,7 @@ import { PRICE_CONFIRMATION_REQUIRED, flush, generate, getDesignState, setDesign
 const PROVIDER_LABELS: Record<DesignRoute['provider'], string> = { anthropic: 'Anthropic', openai: 'OpenAI', google: 'Google' };
 
 /** 操作涉及的路线 */
-export function opRoutes(op: DesignOp): DesignRoute[] {
+export function opRoutes(op: DesignOperation): DesignRoute[] {
   switch (op.kind) {
     case 'brief':
     case 'video-compose':
@@ -24,6 +24,10 @@ export function opRoutes(op: DesignOp): DesignRoute[] {
     case 'diverge':
     case 'refine':
     case 'video-diverge':
+    case 'slides-diverge':
+    case 'slides-refine':
+    case 'brand-diverge':
+    case 'cross-review':
       return op.routes;
     case 'image-diverge':
       return op.directions.map((d) => d.route);
@@ -52,7 +56,8 @@ export function quoteProblem(list: DesignEstimate[]): string | null {
 export const usd = (v: number): string => `$${v < 0.01 && v > 0 ? v.toFixed(4) : v.toFixed(v < 1 ? 3 : 2)}`;
 
 interface Pending {
-  op: DesignOp;
+  op: DesignOperation;
+  projectId: string;
   list: DesignEstimate[];
   notice?: string;
 }
@@ -61,15 +66,16 @@ interface Pending {
  * 生成入口：start(op) 按需报价并弹窗；dialog 由调用方渲染。
  * 返回的 busy 表示正在报价或提交。
  */
-export function useGenerateWithPrice(): { start(op: DesignOp): Promise<void>; dialog: React.JSX.Element | null; busy: boolean } {
+export function useGenerateWithPrice(): { start(op: DesignOperation, expectedRev?: number): Promise<void>; dialog: React.JSX.Element | null; busy: boolean } {
   const [pending, setPending] = useState<Pending | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const quote = useCallback(async (op: DesignOp, notice?: string): Promise<void> => {
+  const quote = useCallback(async (op: DesignOperation, projectId = getDesignState().project?.id, notice?: string): Promise<void> => {
     await flush();
     const p = getDesignState().project;
-    if (!p) return;
+    if (!p || p.id !== projectId || getDesignState().opening) return setPending(null);
     const r = await designApi().estimate(p.id, op);
+    if (getDesignState().project?.id !== projectId || getDesignState().opening) return setPending(null);
     if (!r.ok) {
       setPending(null);
       return setDesignError(`报价失败：${r.error.message}`);
@@ -82,19 +88,21 @@ export function useGenerateWithPrice(): { start(op: DesignOp): Promise<void>; di
     if (!isPaid(r.value)) {
       // 后端认定全部走订阅：直接发起
       setPending(null);
-      await generate(op);
+      await generate(op, undefined, projectId);
       return;
     }
-    setPending({ op, list: r.value, notice });
+    setPending({ op, projectId: p.id, list: r.value, notice });
   }, []);
 
   const start = useCallback(
-    async (op: DesignOp): Promise<void> => {
+    async (op: DesignOperation, expectedRev?: number): Promise<void> => {
       if (busy) return;
       setBusy(true);
       try {
         if (opRoutes(op).some((r) => r.channel === 'api')) await quote(op);
-        else await generate(op);
+        else await generate(op, undefined, undefined, expectedRev);
+      } catch (err) {
+        setDesignError(err instanceof Error ? err.message : String(err));
       } finally {
         setBusy(false);
       }
@@ -107,10 +115,13 @@ export function useGenerateWithPrice(): { start(op: DesignOp): Promise<void>; di
     const c = pending.list.find((e) => e.route.channel === 'api')?.confirmation;
     setBusy(true);
     try {
-      if (!c || Date.now() >= c.expiresAt) return await quote(pending.op, '报价已过期，已重新报价，请再次确认');
-      const r = await generate(pending.op, c.token);
-      if (!r.ok && r.error.code === PRICE_CONFIRMATION_REQUIRED) return await quote(pending.op, r.error.message || '报价已失效，已重新报价，请再次确认');
+      if (!c || Date.now() >= c.expiresAt) return await quote(pending.op, pending.projectId, '报价已过期，已重新报价，请再次确认');
+      const r = await generate(pending.op, c.token, pending.projectId);
+      if (!r.ok && r.error.code === PRICE_CONFIRMATION_REQUIRED) return await quote(pending.op, pending.projectId, r.error.message || '报价已失效，已重新报价，请再次确认');
       setPending(null);
+    } catch (err) {
+      setPending(null);
+      setDesignError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
     }

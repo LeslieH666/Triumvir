@@ -1,4 +1,4 @@
-// 用法：node scripts/design-smoke.mjs [codex|claude|antigravity] [--brief-only|--image|--video]
+// 用法：node scripts/design-smoke.mjs [codex|claude|antigravity] [--brief-only|--image|--video|--p4|--slides-only]
 // 需要本机已登录对应订阅。会消耗订阅额度，在临时目录创建并清理测试项目。
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -7,8 +7,14 @@ import { createServer } from 'vite';
 
 const [agent = 'codex', mode, ...extra] = process.argv.slice(2);
 const providers = { codex: 'openai', claude: 'anthropic', antigravity: 'google' };
-if (!Object.hasOwn(providers, agent) || (mode !== undefined && !['--brief-only', '--image', '--video'].includes(mode)) || extra.length) {
-  console.error('用法：node scripts/design-smoke.mjs [codex|claude|antigravity] [--brief-only|--image|--video]');
+if (!Object.hasOwn(providers, agent) || (mode !== undefined && !['--brief-only', '--image', '--video', '--p4', '--slides-only'].includes(mode)) || extra.length) {
+  console.error('用法：node scripts/design-smoke.mjs [codex|claude|antigravity] [--brief-only|--image|--video|--p4|--slides-only]');
+  process.exit(2);
+}
+const slidesOnly = mode === '--slides-only';
+const p4Only = mode === '--p4' || slidesOnly;
+if (p4Only && agent === 'claude') {
+  console.error('P4 冒烟仅支持 Codex 或 Antigravity 订阅');
   process.exit(2);
 }
 const briefOnly = mode === '--brief-only';
@@ -41,7 +47,7 @@ try {
   };
 
   const store = new DesignStore(userData);
-  const generator = new DesignGenerator(store, userData, adapters, route, !briefOnly && !videoOnly);
+  const generator = new DesignGenerator(store, userData, adapters, route, !briefOnly && !videoOnly && !p4Only);
   let project = await store.create('金融投资概览 · 订阅冒烟');
   const run = async (op) => {
     console.log(op.kind, JSON.stringify(await generator.estimate(project.id, op)));
@@ -52,6 +58,8 @@ try {
         if (progress.type === 'brief') console.log('  简报', progress.brief.pages.length, '页，rev', progress.rev);
         if (progress.type === 'card') console.log('  候选', progress.card.spec.name, 'rev', progress.rev, progress.edge ? '已连接父卡片' : '');
         if (progress.type === 'image-card') console.log('  图片', progress.card.name, 'rev', progress.rev, '资产', progress.assets.length);
+        if (progress.type === 'slides-card') console.log('  幻灯片', progress.card.spec.name, progress.card.spec.slides.length, '页，rev', progress.rev);
+        if (progress.type === 'review') console.log('  互评写入', progress.reviews.length, '条，rev', progress.rev);
         if (progress.type === 'done') {
           if (failure) reject(new Error(failure.code + ' · ' + failure.message));
           else resolve();
@@ -63,7 +71,31 @@ try {
 
   await getQuota('订阅额度（前）');
   try {
-    if (videoOnly) {
+    if (p4Only) {
+      await run({ kind: 'slides-diverge', aspectRatio: '16:9', routes: [route],
+        prompt: 'Return a compact two-slide deck for a fictional neighborhood library: a title slide and a bullets slide. Use system-ui and ui-monospace, short text blocks, no assets or chart data.' });
+      const own = project.cards[0];
+      if (project.rev !== 1 || project.cards.length !== 1 || own?.kind !== 'slides' || own.spec.slides.length !== 2) {
+        throw new Error('幻灯片发散未按预期落盘');
+      }
+      if (slidesOnly) {
+        console.log('幻灯片真实订阅冒烟通过', JSON.stringify({ slides: own.spec.slides.length, rev: project.rev }));
+      } else {
+        const otherRoute = agent === 'codex'
+          ? { agent: 'antigravity', provider: 'google', channel: 'subscription' }
+          : { agent: 'codex', provider: 'openai', channel: 'subscription' };
+        const other = { ...own, id: 'smoke-independent', x: 580, route: otherRoute,
+          spec: { ...own.spec, name: 'Library outreach', slides: own.spec.slides.map((page, index) =>
+            index ? { ...page, title: 'Activities for new members' } : page) } };
+        project = await store.update(project.id, (current) => ({ ...current, cards: [...current.cards, other] }));
+        await run({ kind: 'cross-review', cardIds: [own.id, other.id], routes: [route] });
+        const [self, reviewed] = project.cards;
+        if (project.rev !== 3 || self.reviews?.length || reviewed.reviews?.length !== 1 || reviewed.reviews[0].route.agent !== agent) {
+          throw new Error('互评结果、作者过滤或项目版本不符合契约');
+        }
+        console.log('P4 真实订阅冒烟通过', JSON.stringify({ slides: own.spec.slides.length, total: reviewed.reviews[0].scores.total, rev: project.rev }));
+      }
+    } else if (videoOnly) {
       await run({ kind: 'video-diverge', format: { aspectRatio: '16:9', fps: 30 }, routes: [route],
         prompt: 'Generate exactly one storyboard with one code shot and no overlays. A blue background with a white square moving across the frame for three seconds. Keep the HTML and CSS very short.' });
       const card = project.cards[0];

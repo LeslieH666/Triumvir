@@ -3,9 +3,9 @@ import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { sanitizeCss, sanitizeCustomHtml } from '@shared/design/sanitize';
 import type {
-  DesignEstimate, DesignOp, DesignProgress, DesignProject, DesignRoute, VideoCard, VideoDesignOp, VideoFormat, VideoShot,
+  DesignEstimate, DesignProgress, DesignProject, DesignRoute, VideoCard, VideoDesignOp, VideoFormat, VideoShot,
 } from '@shared/design/types';
-import { DesignFailure, designError } from './errors';
+import { DesignFailure, designAgentFailure, designError } from './errors';
 import type { ImageApiSettings } from './image-api';
 import type { RasterImage } from './image-bytes';
 import { PaidQuotes } from './paid-quote';
@@ -42,7 +42,7 @@ const storyboardResponse = z.strictObject({
   name: z.string().trim().min(1).max(160), shots: z.array(videoShotSchema).min(1).max(12),
 });
 
-export function isVideoOperation(op: DesignOp | null | undefined): op is VideoDesignOp {
+export function isVideoOperation(op: { kind?: unknown } | null | undefined): op is VideoDesignOp {
   return op?.kind === 'video-diverge' || op?.kind === 'video-redo-shot' ||
     op?.kind === 'video-render-shot' || op?.kind === 'video-compose';
 }
@@ -115,7 +115,7 @@ export class VideoGenerator {
     private readonly prepareReference?: (url: string) => Promise<GeminiVideoReference>,
   ) {}
 
-  estimate(project: DesignProject, input: unknown, estimateText: EstimateText): DesignEstimate[] {
+  estimate(project: DesignProject, input: unknown, estimateText: EstimateText, issueConfirmation = true): DesignEstimate[] {
     const op = inputOf(input);
     if (op.kind === 'video-diverge') return this.storyboardJobs(project, op).map(estimateText);
     if (op.kind === 'video-redo-shot') return [estimateText(this.redoJob(project, op))];
@@ -125,6 +125,7 @@ export class VideoGenerator {
     if (shot.kind !== 'ai' || !op.route) return [];
     this.assertPaidShotAvailable(JSON.stringify([project.id, card.id, shot.id]));
     const { estimate, credentialVersion } = this.price(shot, op.route);
+    if (!issueConfirmation) return [estimate];
     return [{ ...estimate, confirmation: this.quotes.issue(project, op, [{ estimate, credentialVersion }]) }];
   }
 
@@ -231,7 +232,7 @@ export class VideoGenerator {
           route = actual;
         }).catch((error: unknown) => {
           if (error instanceof DesignFailure) throw error;
-          throw new DesignFailure('AGENT_FAILED', '分镜生成失败，请检查所选 Agent 的登录状态、模型与订阅额度', true);
+          throw designAgentFailure(error, '分镜生成失败，请检查所选 Agent 的登录状态、模型与订阅额度');
         });
         active.throwIfAborted();
         await run(output, route);
@@ -286,7 +287,7 @@ export class VideoGenerator {
         phase('storyboard', op.cardId, op.shotId);
         const initial = cardOf(project, op.cardId);
         const shot = shotOf(initial, op.shotId);
-        await runText(this.redoJob(project, op), async (revised) => {
+        await runText(this.redoJob(project, op), async (revised, route) => {
           const saved = await this.store.update(project.id, (live) => {
             active.throwIfAborted();
             const current = cardOf(live, initial.id);
@@ -296,7 +297,7 @@ export class VideoGenerator {
               ? { clip: original.clip, poster: original.poster } : {};
             return replaceCard(live, replaceTimeline(current, current.timeline.shots.map((item) =>
               item.id === shot.id ? { ...revised, ...artifacts } : item)));
-          });
+          }, { cardId: initial.id, agent: route.agent });
           publish(saved, initial.id, [], shot.id);
           await addPosters(cardOf(saved, initial.id), shot.id);
         });

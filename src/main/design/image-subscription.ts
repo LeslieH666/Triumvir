@@ -4,7 +4,7 @@ import { isAbsolute, join, resolve } from 'node:path';
 import type { DesignRoute } from '@shared/design/types';
 import type { AgentAdapter } from '../agents/types';
 import { ImageCapacityError, ImageSubagentUnavailableError } from '../agents/antigravity';
-import { DesignFailure } from './errors';
+import { DesignFailure, designAgentFailure } from './errors';
 import { imageBytes, type RasterImage } from './image-bytes';
 
 const THREAD_ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
@@ -58,7 +58,7 @@ export async function subscriptionImage(adapter: AgentAdapter, route: DesignRout
   } catch (error) {
     if (error instanceof DesignFailure) throw error;
     if (error instanceof ImageCapacityError || error instanceof ImageSubagentUnavailableError) throw new DesignFailure('PROVIDER_UNAVAILABLE', error.message, true);
-    throw new DesignFailure('AGENT_FAILED', `${route.agent === 'codex' ? 'Codex' : 'Antigravity'} 订阅生图失败，请检查登录状态和额度`, true);
+    throw designAgentFailure(error, `${route.agent === 'codex' ? 'Codex' : 'Antigravity'} 订阅生图失败，请检查登录状态和额度`);
   }
   if (!file) throw new DesignFailure('IMAGE_MISSING', '订阅通道未返回新生成的图片', true);
   const info = await lstat(file).catch(() => undefined);

@@ -318,3 +318,20 @@ body[data-dz-asset-drag] .dz-preview iframe { pointer-events: none; }
 }
 .dz-video-paid svg { flex: none; margin-top: 2px; color: var(--warn); }
 .dz-video-paid b { color: var(--warn); }
+
+.dz-p4-preview { pointer-events: none; }
+.dz-slide-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.dz-review-badge { flex-shrink: 0; }
+.dz-review-setting, .dz-review-targets label { display: flex; align-items: center; gap: 6px; }
+.dz-review-scores { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 12px; margin: 8px 0; }
+.dz-review-scores div { display: flex; justify-content: space-between; gap: 4px; }
+.dz-review-scores dd { margin: 0; font-variant-numeric: tabular-nums; }
+.dz-workflow-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-block: 8px; }
+.dz-workflow-row > input { min-width: 8em; flex: 1; }
+.dz-review-targets, .dz-workflow-step-editor, .dz-workflow-run { border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; margin: 0 0 12px; }
+.dz-workflow-json { font-family: ui-monospace, monospace; }
+.dz-workflow-run progress { width: 100%; accent-color: var(--accent); }
+.dz-p4-estimates { padding-inline-start: 20px; }
+.dz-p4-estimates li + li { margin-top: 6px; }
+.dz-p4-estimates [aria-current=step] { font-weight: 600; }
+.dz-slide-adjust summary { margin-bottom: var(--space-2); cursor: pointer; color: var(--text-2); }

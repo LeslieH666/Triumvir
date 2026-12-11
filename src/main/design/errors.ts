@@ -1,6 +1,8 @@
 import type { DesignError, DesignResult } from '@shared/design/types';
 import { DesignPatchError } from '@shared/design/patch';
 
+import { CodexDesignError } from '../agents/codex-diagnostic';
+
 export class DesignFailure extends Error implements DesignError {
   constructor(readonly code: string, message: string, readonly retryable = false) {
     super(message);
@@ -23,4 +25,9 @@ export async function designResult<T>(run: () => T | Promise<T>): Promise<Design
   } catch (error) {
     return { ok: false, error: designError(error) };
   }
+}
+
+export function designAgentFailure(error: unknown, fallback: string): DesignFailure {
+  if (error instanceof DesignFailure) return error;
+  return new DesignFailure('AGENT_FAILED', error instanceof CodexDesignError ? error.message : fallback, true);
 }

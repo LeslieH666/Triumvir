@@ -1,6 +1,6 @@
 import { z } from 'zod';
-import { designSpecSchema } from '@shared/design/spec';
-import { DESIGN_PROJECT_SCHEMA_VERSION } from '@shared/design/types';
+import { blockSchema, designSpecSchema } from '@shared/design/spec';
+import { DESIGN_PROJECT_SCHEMA_VERSION, DESIGN_SPEC_VERSION } from '@shared/design/types';
 
 const id = z.string().min(1).max(128);
 const pointer = z.string().regex(/^(?:\/(?:[^~]|~[01])*)?$/);
@@ -150,11 +150,87 @@ export const videoTimelineSchema = videoFormat.extend({ shots: z.array(videoShot
   }
 });
 
+const { tokens, components } = designSpecSchema.shape;
+const aspectRatio = z.enum(['16:9', '4:3']);
+export const slidePageSchema = z.strictObject({
+  id, title: z.string().trim().min(1).max(200),
+  layout: z.enum(['title', 'bullets', 'image-text', 'chart', 'comparison', 'closing']),
+  blocks: z.array(blockSchema).max(30), imageAssetId: id.optional(),
+}).refine((slide) => !slide.imageAssetId || slide.layout === 'image-text', { path: ['imageAssetId'] });
+
+export const slideSpecSchema = z.strictObject({
+  specVersion: z.literal(DESIGN_SPEC_VERSION), name: z.string().trim().min(1).max(160),
+  aspectRatio, tokens, components, slides: z.array(slidePageSchema).min(1).max(24), data: jsonRecord.optional(),
+}).superRefine(({ slides, data }, ctx) => {
+  const slideIds = new Set<string>();
+  for (const [index, slide] of slides.entries()) {
+    if (slideIds.has(slide.id)) ctx.addIssue({ code: 'custom', path: ['slides', index, 'id'], message: '幻灯片 ID 重复' });
+    slideIds.add(slide.id);
+    const ids = new Set<string>();
+    const pending = [...slide.blocks];
+    while (pending.length) {
+      const block = pending.pop()!;
+      if (ids.has(block.id) || ids.size >= 100 || block.type === 'custom' || block.customId !== undefined ||
+          (block.dataKey !== undefined && (!data || !Object.hasOwn(data, block.dataKey)))) {
+        ctx.addIssue({ code: 'custom', path: ['slides', index, 'blocks'], message: '幻灯片区块 ID、类型、数量或数据引用无效' });
+        break;
+      }
+      ids.add(block.id);
+      if (block.children) pending.push(...block.children);
+    }
+  }
+});
+
+export const brandSpecSchema = z.strictObject({
+  specVersion: z.literal(DESIGN_SPEC_VERSION), name: z.string().trim().min(1).max(160),
+  logo: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('asset'), assetId: id }),
+    z.strictObject({ kind: z.literal('svg'), svg: z.string().min(1).max(MAX_LAYER_SVG) }),
+  ]),
+  palette: tokens.shape.color,
+  fonts: tokens.shape.font.pick({ family: true, mono: true, weightRegular: true, weightBold: true }),
+  examples: z.array(z.strictObject({
+    id, kind: z.enum(['business-card', 'social-avatar', 'app-icon']), composition: imageCompositionSchema,
+  })).min(2).max(3).refine((examples) => new Set(examples.map(({ id }) => id)).size === examples.length &&
+    new Set(examples.map(({ kind }) => kind)).size === examples.length),
+});
+
+const reviewRoutes = z.array(routeSchema).min(1).max(3)
+  .refine((routes) => new Set(routes.map(({ agent }) => agent)).size === routes.length);
+export const p4OpSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('cross-review'), cardIds: z.array(id).min(1).max(24)
+    .refine((ids) => new Set(ids).size === ids.length), routes: reviewRoutes }),
+  z.strictObject({ kind: z.literal('slides-diverge'), prompt: description, aspectRatio, routes: z.array(routeSchema).min(1).max(3) }),
+  z.strictObject({ kind: z.literal('slides-refine'), parentCardId: id, slideId: id, annotationIds: z.array(id),
+    variants: z.number().int().min(1).max(3), routes: z.array(routeSchema).min(1).max(3) }),
+  z.strictObject({ kind: z.literal('brand-diverge'), prompt: description, routes: z.array(routeSchema).min(1).max(3) }),
+]);
+
+export const operationSchema = z.discriminatedUnion('kind', [...opSchema.options, ...imageOpSchema.options, ...videoOpSchema.options, ...p4OpSchema.options]);
+
+const annotation = z.strictObject({
+  id, path: pointer, text: z.string(), createdAt: timestamp, resolved: z.boolean().optional(), sourceReviewId: id.optional(),
+});
+const annotations = z.array(annotation).refine((items) => {
+  const adopted = items.filter((item) => item.sourceReviewId);
+  return adopted.every((item) => item.path === '') &&
+    new Set(adopted.map((item) => item.sourceReviewId)).size === adopted.length;
+});
+const score = z.number().int().min(0).max(100);
+export const scoreDimensions = z.strictObject({ briefFit: score, visualHierarchy: score, coherence: score, originality: score });
+const reviewScores = scoreDimensions.extend({ total: score }).refine(({ total, ...dims }) =>
+  total === Math.round(Object.values(dims).reduce((sum, value) => sum + value, 0) / 4));
+const reviews = z.array(z.strictObject({
+  id, route: routeSchema, scores: reviewScores, suggestion: z.string().trim().min(1).max(500),
+  sourceHash: z.string().regex(/^[0-9a-f]{64}$/), createdAt: timestamp,
+})).max(3).refine((items) => new Set(items.map(({ route }) => route.agent)).size === items.length &&
+  new Set(items.map(({ id }) => id)).size === items.length).optional();
+
 const card = z.discriminatedUnion('kind', [
   z.strictObject({
     ...cardBase, kind: z.literal('candidate'), spec: designSpecSchema, route: routeSchema.optional(),
     origin: z.enum(['diverge', 'refine', 'expand', 'local', 'mix']), pinned: z.boolean().optional(), thumbnail: id.optional(),
-    annotations: z.array(z.strictObject({ id, path: pointer, text: z.string(), createdAt: timestamp, resolved: z.boolean().optional() })),
+    annotations, reviews,
   }),
   z.strictObject({ ...cardBase, kind: z.literal('reference'), asset, note: z.string().optional() }),
   z.strictObject({ ...cardBase, kind: z.literal('component'), sourceCardId: id, path: pointer }),
@@ -162,12 +238,17 @@ const card = z.discriminatedUnion('kind', [
   z.strictObject({
     ...cardBase, kind: z.literal('image'), name: z.string().trim().min(1), route: routeSchema.optional(),
     origin: z.enum(['diverge', 'redo-layer', 'inpaint', 'local']),
-    composition: imageCompositionSchema,
+    composition: imageCompositionSchema, annotations: annotations.optional(), reviews,
   }),
   z.strictObject({
     ...cardBase, kind: z.literal('video'), name: z.string().trim().min(1), route: routeSchema.optional(),
     origin: z.enum(['diverge', 'local']), timeline: videoTimelineSchema, composition: videoArtifact.optional(),
+    annotations: annotations.optional(), reviews,
   }),
+  z.strictObject({ ...cardBase, kind: z.literal('slides'), spec: slideSpecSchema, route: routeSchema.optional(),
+    origin: z.enum(['diverge', 'refine', 'local']), annotations, reviews }),
+  z.strictObject({ ...cardBase, kind: z.literal('brand'), spec: brandSpecSchema, route: routeSchema.optional(),
+    origin: z.enum(['diverge', 'local']), annotations, reviews }),
 ]);
 
 export const projectSchema = z.strictObject({
@@ -204,12 +285,28 @@ export const projectSchema = z.strictObject({
         }
       }
     }
-    if (card.kind !== 'image') continue;
-    for (const [layerIndex, layer] of card.composition.layers.entries()) {
-      const refs = layer.kind === 'image' ? [layer.assetId] : layer.kind === 'ai'
-        ? [...layer.referenceAssetIds, ...(layer.resultAssetId ? [layer.resultAssetId] : [])] : [];
-      if (refs.some((ref) => !isImage(ref))) {
-        ctx.addIssue({ code: 'custom', path: ['cards', cardIndex, 'composition', 'layers', layerIndex], message: '图层引用了未登记的资产' });
+    const path = ['cards', cardIndex] as const;
+    if (card.kind === 'slides') {
+      for (const [index, slide] of card.spec.slides.entries()) {
+        if (slide.imageAssetId && !isImage(slide.imageAssetId)) {
+          ctx.addIssue({ code: 'custom', path: [...path, 'spec', 'slides', index, 'imageAssetId'], message: '幻灯片图片必须引用项目内的图片资产' });
+        }
+      }
+    }
+    if (card.kind === 'brand' && card.spec.logo.kind === 'asset' &&
+        !['image/svg+xml', 'image/svg'].includes(assets.get(card.spec.logo.assetId) ?? '')) {
+      ctx.addIssue({ code: 'custom', path: [...path, 'spec', 'logo'], message: '标志必须引用项目内的 SVG 资产' });
+    }
+    const compositions = card.kind === 'image' ? [{ value: card.composition, path: [...path, 'composition'] }]
+      : card.kind === 'brand' ? card.spec.examples.map(({ composition }, index) =>
+        ({ value: composition, path: [...path, 'spec', 'examples', index, 'composition'] })) : [];
+    for (const composition of compositions) {
+      for (const [layerIndex, layer] of composition.value.layers.entries()) {
+        const refs = layer.kind === 'image' ? [layer.assetId] : layer.kind === 'ai'
+          ? [...layer.referenceAssetIds, ...(layer.resultAssetId ? [layer.resultAssetId] : [])] : [];
+        if (refs.some((ref) => !isImage(ref))) {
+          ctx.addIssue({ code: 'custom', path: [...composition.path, 'layers', layerIndex], message: '图层引用了未登记的图片资产' });
+        }
       }
     }
   }
