@@ -27,9 +27,27 @@ $r = New-Object TriumvirWinCap+RECT
 $w = $r.Right - $r.Left; $ht = $r.Bottom - $r.Top
 if ($w -le 0 -or $ht -le 0) { throw '窗口尺寸无效（是否被最小化？）' }
 $bmp = New-Object System.Drawing.Bitmap $w, $ht
-$g = [System.Drawing.Graphics]::FromImage($bmp)
-$hdc = $g.GetHdc()
-try { [TriumvirWinCap]::PrintWindow($h, $hdc, 2) | Out-Null } finally { $g.ReleaseHdc($hdc); $g.Dispose() }
-$bmp.Save($Out, [System.Drawing.Imaging.ImageFormat]::Png)
-$bmp.Dispose()
+try {
+  $g = [System.Drawing.Graphics]::FromImage($bmp)
+  $hdc = $g.GetHdc()
+  try {
+    if (-not [TriumvirWinCap]::PrintWindow($h, $hdc, 2)) { throw 'PrintWindow 截图失败' }
+  } finally { $g.ReleaseHdc($hdc); $g.Dispose() }
+
+  # PrintWindow 偶尔只返回纯色客户区。采样避开标题栏和边框。
+  $background = $bmp.GetPixel([int]($w / 2), [int]($ht / 2)).ToArgb()
+  $hasContent = $false
+  for ($y = 2; $y -lt 10 -and -not $hasContent; $y++) {
+    for ($x = 1; $x -lt 15; $x++) {
+      if ($bmp.GetPixel([int]($w * $x / 15), [int]($ht * $y / 10)).ToArgb() -ne $background) {
+        $hasContent = $true
+        break
+      }
+    }
+  }
+  if (-not $hasContent) { throw 'PrintWindow 截图客户区为空白' }
+  $bmp.Save($Out, [System.Drawing.Imaging.ImageFormat]::Png)
+} finally {
+  $bmp.Dispose()
+}
 "window=${w}x${ht}"

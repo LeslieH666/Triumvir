@@ -880,6 +880,27 @@ function syncTitleBarOverlay(): void {
   if (!IS_MAC && win && !win.isDestroyed()) win.setTitleBarOverlay(titleBarOverlay());
 }
 
+async function loadMainWindow(window: BrowserWindow): Promise<void> {
+  const devUrl = process.env.ELECTRON_RENDERER_URL;
+  const renderer = join(import.meta.dirname, '../renderer/index.html');
+  const load = () => devUrl ? window.loadURL(devUrl) : window.loadFile(renderer);
+  try {
+    await load();
+  } catch (firstError) {
+    if (quitting || window.isDestroyed()) return;
+    console.warn('[main-window] Initial navigation failed, retrying:', firstError);
+    await sleep(500);
+    if (quitting || window.isDestroyed()) return;
+    try {
+      await load();
+    } catch (error) {
+      if (quitting || window.isDestroyed()) return;
+      console.error('[main-window] Navigation retry failed:', error);
+      dialog.showErrorBox('Triumvir 界面加载失败', String(error));
+    }
+  }
+}
+
 function createWindow(): void {
   const { workArea, workAreaSize } = screen.getPrimaryDisplay();
   const width = Math.min(1440, workAreaSize.width);
@@ -930,8 +951,10 @@ function createWindow(): void {
     win = null;
     if (!IS_MAC && !quitting) app.quit();
   });
-  if (process.env.ELECTRON_RENDERER_URL) void win.loadURL(process.env.ELECTRON_RENDERER_URL);
-  else void win.loadFile(join(import.meta.dirname, '../renderer/index.html'));
+  win.webContents.on('render-process-gone', (_event, details) => {
+    console.error('[main-window] Renderer process gone:', details);
+  });
+  void loadMainWindow(win);
 }
 
 app.on('before-quit', (e) => {

@@ -76,12 +76,12 @@ echo "▸ 同步源码到 $HOST:$DIR"
 ssh "$HOST" "New-Item -ItemType Directory -Force -Path '$DIR' | Out-Null"
 TAR="$(mktemp -t triumvir-src).tgz"
 (cd "$ROOT" && COPYFILE_DISABLE=1 tar --exclude ./node_modules --exclude ./out --exclude ./dist \
-  --exclude ./.git --exclude ./.win-test -czf "$TAR" .)
+  --exclude ./.git --exclude ./.win-test --exclude ./.triumvir --exclude ./docs/plans -czf "$TAR" .)
 scp -q "$TAR" "$HOST:$DIR_FWD/src.tgz"
 rm -f "$TAR"
 remote_ps <<EOF
 Set-Location '$DIR'
-foreach (\$d in 'src','scripts','build','docs') { if (Test-Path \$d) { Remove-Item -Recurse -Force \$d } }
+foreach (\$d in 'src','scripts','build') { if (Test-Path \$d) { Remove-Item -Recurse -Force \$d } }
 tar -xzf src.tgz; if (\$LASTEXITCODE) { throw 'tar 解压失败' }
 Remove-Item src.tgz
 EOF
@@ -152,17 +152,17 @@ fi
 
 if [ "$GUI" = 1 ]; then
   echo "▸ 在 Windows 桌面启动并截图（等待 ${WAIT}s${VIEW:+，然后切到 $VIEW 视图}）"
-  remote_ps <<EOF
+  SMOKE_STATUS="$(remote_ps <<EOF
 \$dir = '$DIR'
 @"
 Get-CimInstance Win32_Process -Filter "Name='electron.exe'" | Where-Object { \`\$_.CommandLine -like '*\$dir\\*' } | ForEach-Object { Stop-Process -Id \`\$_.ProcessId -Force }
-Remove-Item '\$dir\smoke.png','\$dir\smoke-window.png','\$dir\smoke.txt' -ErrorAction SilentlyContinue
+Remove-Item '\$dir\smoke.png','\$dir\smoke-window.png','\$dir\smoke-renderer.png','\$dir\smoke.txt' -ErrorAction SilentlyContinue
 \`\$env:AGENT_HUB_MCP_PORT = '$PORT'
 \`\$a = @('"\$dir"'); if ('$VIEW') { \`\$a = @('--remote-debugging-port=$CDP_PORT') + \`\$a }
 \`\$p = Start-Process -FilePath '\$dir\node_modules\electron\dist\electron.exe' -ArgumentList \`\$a -WorkingDirectory '\$dir' -RedirectStandardError '\$dir\electron-err.log' -RedirectStandardOutput '\$dir\electron-out.log' -PassThru
 Start-Sleep -Seconds $WAIT
 \`\$view = 'default'
-if ('$VIEW') { try { \`\$view = (& '\$dir\scripts\win-set-view.ps1' -Port $CDP_PORT -View '$VIEW') -join ' ' } catch { \`\$view = "error: \`\$_" } }
+if ('$VIEW') { try { \`\$view = (& '\$dir\scripts\win-set-view.ps1' -Port $CDP_PORT -MainFile '\$dir\out\renderer\index.html' -View '$VIEW' -Screenshot '\$dir\smoke-renderer.png') -join ' ' } catch { \`\$view = "error: \`\$_" } }
 # 声明 DPI 感知，否则在 125% 等缩放下只能截到屏幕左上角的一部分
 Add-Type -Namespace Win32 -Name Dpi -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetProcessDPIAware();'
 [Win32.Dpi]::SetProcessDPIAware() | Out-Null
@@ -171,8 +171,20 @@ Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 \`\$bmp = New-Object System.Drawing.Bitmap \`\$b.Width, \`\$b.Height
 [System.Drawing.Graphics]::FromImage(\`\$bmp).CopyFromScreen(\`\$b.Location, [System.Drawing.Point]::Empty, \`\$b.Size)
 \`\$bmp.Save('\$dir\smoke.png', [System.Drawing.Imaging.ImageFormat]::Png)
-# --view：另外截取应用窗口本身（不受其他窗口遮挡）
-if ('$VIEW') { try { \`\$view += ' ' + (& '\$dir\scripts\win-capture-window.ps1' -ProcessId \`\$p.Id -Out '\$dir\smoke-window.png') } catch { \`\$view += " capture-error: \`\$_" } }
+# --view：优先截取原生窗口；PrintWindow 返回空白时，保存主页面的合成截图。
+if ('$VIEW') {
+  try {
+    \`\$view += ' ' + (& '\$dir\scripts\win-capture-window.ps1' -ProcessId \`\$p.Id -Out '\$dir\smoke-window.png')
+  } catch {
+    if (Test-Path '\$dir\smoke-renderer.png') {
+      Move-Item -Force '\$dir\smoke-renderer.png' '\$dir\smoke-window.png'
+      \`\$view += ' window=renderer-cdp'
+    } else {
+      \`\$view += " capture-error: \`\$_"
+    }
+  }
+  Remove-Item '\$dir\smoke-renderer.png' -ErrorAction SilentlyContinue
+}
 \`\$titles = (Get-Process electron -ErrorAction SilentlyContinue | Where-Object MainWindowTitle | ForEach-Object MainWindowTitle) -join ' | '
 "alive=\`\$(-not \`\$p.HasExited) exitCode=\`\$(\`\$p.ExitCode) windows=\`\$titles view=\`\$view" | Out-File '\$dir\smoke.txt' -Encoding utf8
 "@ | Set-Content "\$dir\smoke.ps1" -Encoding UTF8
@@ -183,10 +195,12 @@ Register-ScheduledTask -TaskName '$TASK' -Action \$action -Principal \$principal
 # 先删除上次的结果，否则等待循环会读到旧的 smoke.txt
 Remove-Item "\$dir\smoke.png","\$dir\smoke.txt" -ErrorAction SilentlyContinue
 Start-ScheduledTask -TaskName '$TASK'
-for (\$i = 0; \$i -lt ($WAIT + 80) -and -not (Test-Path "\$dir\smoke.txt"); \$i++) { Start-Sleep 1 }
+for (\$i = 0; \$i -lt ($WAIT + 105) -and -not (Test-Path "\$dir\smoke.txt"); \$i++) { Start-Sleep 1 }
 if (-not (Test-Path "\$dir\smoke.txt")) { throw '截图超时：Windows 用户是否已登录桌面？' }
 Get-Content "\$dir\smoke.txt"
 EOF
+  )"
+  echo "$SMOKE_STATUS"
   scp -q "$HOST:$DIR_FWD/smoke.png" "$OUT/smoke.png"
   if [ -n "$VIEW" ]; then
     rm -f "$OUT/smoke-window.png"  # 只在 --view 时更新窗口截图，避免拿到旧图
@@ -197,6 +211,10 @@ EOF
   echo "  截图：$OUT/smoke.png"
   echo "  日志：$OUT/electron-err.log、$OUT/electron-out.log"
   echo "  （应用仍在 Windows 桌面上运行，便于继续观察；下次 --gui 会先关闭它）"
+  if [ -n "$VIEW" ] && { [[ "$SMOKE_STATUS" != alive=True*view=view="$VIEW"\ window=* ]] || [ ! -s "$OUT/smoke-window.png" ]; }; then
+    echo "GUI 冒烟失败：未确认 $VIEW 视图与主窗口截图" >&2
+    exit 1
+  fi
 fi
 
 echo "✓ Windows 测试完成"
